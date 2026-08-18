@@ -1,0 +1,13 @@
+services:
+  light-tts:
+    build: .
+    container_name: light-tts-studio
+    restart: unless-stopped
+    ports:
+      - "7860:7860"
+    environment:
+      TTS_HOST: "0.0.0.0"
+      TTS_PORT: "7860"
+      OUTPUT_RETENTION_HOURS: "24"
+    volumes:
+      - ./outputs:/app/outputs
