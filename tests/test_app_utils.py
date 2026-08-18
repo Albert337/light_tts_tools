@@ -117,6 +117,20 @@ class TestPureFunctions(unittest.TestCase):
         self.assertEqual(fn(["一。", "二。"], 2), ["一。", "二。"] )
         self.assertEqual(fn(["一。", "二。", "三。", "四。"], 2), ["一。二。", "三。四。"])
 
+    def test_melotts_speed_mapping(self):
+        fn = get_function("_melotts_speed")
+        self.assertAlmostEqual(fn(0), 1.0)
+        self.assertGreater(fn(20), 1.0)
+        self.assertLess(fn(-20), 1.0)
+
+    def test_melotts_estimated_boundaries(self):
+        fn = get_function("_estimated_boundaries_from_duration")
+        cues = fn(["第一句。", "这是更长的第二句话。"], 6.0)
+        self.assertEqual(len(cues), 2)
+        self.assertAlmostEqual(cues[0]["start"], 0.0)
+        self.assertAlmostEqual(cues[-1]["end"], 6.0)
+        self.assertLess(cues[0]["end"], cues[1]["end"])
+
     def test_synthesize_is_async_generator(self):
         node = next(
             n for n in TREE.body

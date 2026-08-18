@@ -1,0 +1,4 @@
+# Optional local CPU TTS backend.
+# MeloTTS upstream recommends installing from its Git repository.
+MeloTTS @ git+https://github.com/myshell-ai/MeloTTS.git
+imageio-ffmpeg>=0.5,<1

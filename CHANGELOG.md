@@ -1,17 +1,26 @@
 # Changelog
 
+## v1.6.0
+
+- Added switchable TTS backend: Edge-TTS / MeloTTS.
+- Kept the existing Gradio UI, file import, translation, SRT, ZIP, cache, and pronunciation options.
+- MeloTTS is optional and lazy-loaded on first use; models are cached in memory for later requests.
+- MeloTTS Chinese uses its own G2P instead of the Edge-specific homophone-anchor workaround; explicit custom pronunciation replacements still work.
+- MeloTTS output is converted from WAV to MP3 with system ffmpeg or the optional `imageio-ffmpeg` package.
+- Sentence-level SRT timestamps for MeloTTS are estimated from final audio duration because MeloTTS does not expose Edge-style SentenceBoundary events.
+- Audio cache keys now include the selected backend.
+
 ## v1.5.0
 
-- MP3 与字幕翻译解耦：Gradio generator 两阶段返回，音频先可用。
-- Edge-TTS 首包优先：翻译任务延迟到音频首包后启动，降低短文本建连竞争。
-- 字幕从逐句网络请求改为批量翻译。
-- 翻译默认总超时降至 3 秒；音频完成后额外等待默认仅 0.9 秒。
-- 增加本地音频缓存，相同文本/音色/prosody 可复用。
-- ZIP 改用 STORE 模式，避免对 MP3 再压缩。
-- Argos Translator 对象缓存，并序列化 CPU 推理，避免多 Worker 争抢模型。
-- 去掉 v1.4 内置短语纠音表作为主方案。
-- 新增 pypinyin + CC-CEDICT 上下文 G2P。
-- 新增自动“拼音 → 单音同音字锚点”纠音，不依赖逐个短语预配置。
-- 新增可选 g2pW 上下文模型模式。
-- 自定义发音替换保留为专名兜底。
-- SRT 全程使用原始文本映射，不使用 TTS 替换文本生成字幕。
+- Fast two-stage output: MP3 first, ZIP afterwards.
+- Batched subtitle translation and shorter translation grace window.
+- Audio cache.
+- Context-sensitive pronunciation pipeline with optional g2pW.
+
+## v1.6.1
+- Windows `start.bat` no longer upgrades pip or runs `pip install` on every startup.
+- Dependency import check skips all network installation after the first successful install.
+- First-run installer retries the official PyPI index and then a configurable fallback mirror.
+- Added `install_deps.bat` for explicit dependency installation and `start_no_install.bat` for fully offline startup after dependencies are ready.
+- All Windows startup/install failures now `pause` instead of flashing closed.
+- MeloTTS installer now preserves its error window and uses the same pip retry/mirror logic.

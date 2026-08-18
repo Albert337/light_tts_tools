@@ -9,7 +9,9 @@ import importlib.util
 import os
 import re
 import shutil
+import subprocess
 import threading
+import wave
 import time
 import uuid
 import zipfile
@@ -44,7 +46,7 @@ except ImportError:
 
 
 APP_NAME = "Light TTS Studio"
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.6.1"
 BASE_DIR = Path(__file__).resolve().parent
 OUTPUT_DIR = BASE_DIR / "outputs"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -93,6 +95,26 @@ TRANSLATE_POOL = ThreadPoolExecutor(
 _TRANSLATOR_LOCAL = threading.local()
 _CLEANUP_LOCK = threading.Lock()
 _LAST_CLEANUP = 0.0
+
+
+MELOTTS_DEVICE = os.getenv("MELOTTS_DEVICE", "cpu").strip() or "cpu"
+MELOTTS_PRELOAD = os.getenv("MELOTTS_PRELOAD", "false").lower() in {"1", "true", "yes", "on"}
+MELOTTS_MODEL_CACHE: dict[str, object] = {}
+MELOTTS_MODEL_LOCK = threading.Lock()
+
+TTS_BACKEND_CHOICES = [
+    ("Edge-TTS · 在线免 Key", "edge"),
+    ("MeloTTS · 本地 CPU", "melo"),
+]
+
+MELO_VOICE_CHOICES = [
+    ("中文 · MeloTTS · 本地", "ZH"),
+    ("English · US · MeloTTS", "EN-US"),
+    ("English · UK · MeloTTS", "EN-BR"),
+    ("English · India · MeloTTS", "EN_INDIA"),
+    ("English · AU · MeloTTS", "EN-AU"),
+    ("English · Default · MeloTTS", "EN-Default"),
+]
 
 VOICE_CHOICES = [
     ("中文 · 晓晓 · 女声", "zh-CN-XiaoxiaoNeural"),
@@ -998,6 +1020,119 @@ def _save_audio_cache(key: str, mp3_source: Path, boundaries: list[dict]) -> Non
         pass
 
 
+
+def _melotts_importable() -> bool:
+    return importlib.util.find_spec("melo") is not None
+
+
+def _get_melotts_model(language: str):
+    """Lazy-load and cache a MeloTTS model. The first load may download checkpoints."""
+    if not _melotts_importable():
+        raise RuntimeError(
+            "未安装 MeloTTS。请先执行：pip install -r requirements-melotts.txt，"
+            "然后运行 python setup_melotts.py。"
+        )
+    lang = "ZH" if language == "ZH" else "EN"
+    with MELOTTS_MODEL_LOCK:
+        cached = MELOTTS_MODEL_CACHE.get(lang)
+        if cached is not None:
+            return cached
+        from melo.api import TTS as MeloTTS
+        model = MeloTTS(language=lang, device=MELOTTS_DEVICE)
+        MELOTTS_MODEL_CACHE[lang] = model
+        return model
+
+
+def _melotts_speed(rate_value: int) -> float:
+    """Map Edge-style rate percentage to MeloTTS speed."""
+    return max(0.55, min(1.8, 1.0 + float(rate_value) / 100.0))
+
+
+def _wav_duration_seconds(path: Path) -> float:
+    with wave.open(str(path), "rb") as wf:
+        frames = wf.getnframes()
+        rate = wf.getframerate()
+        return float(frames) / float(rate) if rate else 0.0
+
+
+def _ffmpeg_executable() -> str:
+    system_ffmpeg = shutil.which("ffmpeg")
+    if system_ffmpeg:
+        return system_ffmpeg
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception as exc:
+        raise RuntimeError(
+            "MeloTTS 已生成 WAV，但缺少 MP3 编码器。请安装 imageio-ffmpeg "
+            "或系统 ffmpeg。"
+        ) from exc
+
+
+def _wav_to_mp3(wav_path: Path, mp3_path: Path) -> None:
+    cmd = [
+        _ffmpeg_executable(), "-y", "-loglevel", "error",
+        "-i", str(wav_path), "-codec:a", "libmp3lame", "-q:a", "3", str(mp3_path),
+    ]
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if not mp3_path.exists() or mp3_path.stat().st_size == 0:
+        raise RuntimeError("MeloTTS 音频转 MP3 失败。")
+
+
+def _estimated_boundaries_from_duration(segments: list[str], duration: float) -> list[dict]:
+    """Create sentence-level timings for MeloTTS, which does not expose sentence boundaries."""
+    segments = [x for x in segments if x and x.strip()] or [""]
+    duration = max(0.2, float(duration))
+    weights = [max(1, len(re.sub(r"[\\s，。！？；：,.!?;:]", "", x))) for x in segments]
+    total_weight = max(1, sum(weights))
+    result = []
+    cursor = 0.0
+    for index, (segment, weight) in enumerate(zip(segments, weights)):
+        end = duration if index == len(segments) - 1 else cursor + duration * weight / total_weight
+        result.append({"start": cursor, "end": max(cursor + 0.05, end), "spoken": segment})
+        cursor = end
+    if result:
+        result[-1]["end"] = duration
+    return result
+
+
+def _prepare_melo_pronunciation_text(text: str, mode: str, custom_raw: str):
+    """MeloTTS has its own Chinese G2P; skip Edge-specific homophone anchors.
+
+    Explicit user replacements remain available as a final override.
+    """
+    if mode == "off":
+        return text, [], "MeloTTS 内置 G2P"
+    rules = parse_pronunciation_rules(custom_raw)
+    if not rules:
+        return text, [], "MeloTTS 内置 G2P"
+    spoken, applied = apply_pronunciation_rules(text, rules)
+    return spoken, applied, "MeloTTS 内置 G2P + 自定义替换"
+
+
+def _melotts_synthesize_sync(text: str, voice: str, wav_path: Path, mp3_path: Path, speed: float) -> float:
+    language = "ZH" if voice == "ZH" else "EN"
+    model = _get_melotts_model(language)
+    speaker_ids = model.hps.data.spk2id
+    speaker_key = "ZH" if language == "ZH" else voice
+    if speaker_key not in speaker_ids:
+        speaker_key = next(iter(speaker_ids.keys()))
+    model.tts_to_file(text, speaker_ids[speaker_key], str(wav_path), speed=speed)
+    duration = _wav_duration_seconds(wav_path)
+    _wav_to_mp3(wav_path, mp3_path)
+    try:
+        wav_path.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return duration
+
+
+def update_voice_choices(tts_backend: str):
+    if tts_backend == "melo":
+        return gr.update(choices=MELO_VOICE_CHOICES, value="ZH")
+    return gr.update(choices=VOICE_CHOICES, value="zh-CN-XiaoxiaoNeural")
+
+
 def _status_html(
     title: str,
     *,
@@ -1028,6 +1163,7 @@ def _status_html(
 
 async def synthesize(
     text: str,
+    tts_backend: str,
     voice: str,
     style: str,
     custom_rate: int,
@@ -1041,7 +1177,7 @@ async def synthesize(
 ):
     """Two-stage generator: return MP3 first, then finish subtitle ZIP.
 
-    The critical path is only Edge TTS (or the local audio cache). Translation
+    The critical path is the selected TTS backend (Edge-TTS or local MeloTTS). Translation
     is batched and allowed only a short grace period after audio is ready.
     """
     total_started = time.perf_counter()
@@ -1077,9 +1213,14 @@ async def synthesize(
     pronunciation_started = time.perf_counter()
     try:
         if detected == "zh":
-            tts_text, applied_pronunciations, pronunciation_provider = prepare_pronunciation_text(
-                text, pronunciation_mode, pronunciation_custom
-            )
+            if tts_backend == "melo":
+                tts_text, applied_pronunciations, pronunciation_provider = _prepare_melo_pronunciation_text(
+                    text, pronunciation_mode, pronunciation_custom
+                )
+            else:
+                tts_text, applied_pronunciations, pronunciation_provider = prepare_pronunciation_text(
+                    text, pronunciation_mode, pronunciation_custom
+                )
         else:
             tts_text, applied_pronunciations, pronunciation_provider = text, [], "非中文跳过"
     except ValueError as exc:
@@ -1101,50 +1242,69 @@ async def synthesize(
             )
 
     tts_started = time.perf_counter()
-    cache_key = _audio_cache_key(tts_text, voice, rate, pitch, volume)
+    backend_voice_key = f"{tts_backend}:{voice}"
+    backend_rate_key = rate if tts_backend == "edge" else f"speed={_melotts_speed(rate_value):.3f}"
+    cache_key = _audio_cache_key(tts_text, backend_voice_key, backend_rate_key, pitch, volume)
     raw_boundaries = _load_audio_cache(cache_key, mp3_path)
     cache_hit = raw_boundaries is not None
 
-    # If audio is cached there is no TTS handshake to protect, so translation can
-    # start immediately. For a cache miss we wait for the first audio packet,
-    # prioritizing Edge-TTS connection establishment and time-to-first-audio.
     if cache_hit:
         start_translation_task()
 
     if raw_boundaries is None:
-        communicate = edge_tts.Communicate(
-            text=tts_text,
-            voice=voice,
-            rate=rate,
-            pitch=pitch,
-            volume=volume,
-            boundary="SentenceBoundary",
-            proxy=EDGE_TTS_PROXY,
-        )
-        raw_boundaries = []
-        try:
-            with mp3_path.open("wb") as audio_file:
-                async for chunk in communicate.stream():
-                    if chunk["type"] == "audio":
-                        audio_file.write(chunk["data"])
-                        start_translation_task()
-                    elif chunk["type"] == "SentenceBoundary":
-                        raw_boundaries.append(
-                            {
-                                "start": chunk["offset"] / 10_000_000,
-                                "end": (chunk["offset"] + chunk["duration"]) / 10_000_000,
-                                "spoken": chunk.get("text", ""),
-                            }
-                        )
-        except Exception:
-            if translation_task and not translation_task.done():
-                translation_task.cancel()
-            raise
+        if tts_backend == "melo":
+            if not _melotts_importable():
+                raise gr.Error(
+                    "未安装 MeloTTS 本地后端。请先执行 pip install -r requirements-melotts.txt，"
+                    "再运行 python setup_melotts.py。"
+                )
+            start_translation_task()
+            wav_path = job_dir / "speech_melo.wav"
+            try:
+                duration = await asyncio.to_thread(
+                    _melotts_synthesize_sync,
+                    tts_text, voice, wav_path, mp3_path, _melotts_speed(rate_value),
+                )
+            except Exception as exc:
+                if translation_task and not translation_task.done():
+                    translation_task.cancel()
+                raise gr.Error(f"MeloTTS 本地生成失败：{exc}") from exc
+            raw_boundaries = _estimated_boundaries_from_duration(source_segments, duration)
+        else:
+            communicate = edge_tts.Communicate(
+                text=tts_text,
+                voice=voice,
+                rate=rate,
+                pitch=pitch,
+                volume=volume,
+                boundary="SentenceBoundary",
+                proxy=EDGE_TTS_PROXY,
+            )
+            raw_boundaries = []
+            try:
+                with mp3_path.open("wb") as audio_file:
+                    async for chunk in communicate.stream():
+                        if chunk["type"] == "audio":
+                            audio_file.write(chunk["data"])
+                            start_translation_task()
+                        elif chunk["type"] == "SentenceBoundary":
+                            raw_boundaries.append(
+                                {
+                                    "start": chunk["offset"] / 10_000_000,
+                                    "end": (chunk["offset"] + chunk["duration"]) / 10_000_000,
+                                    "spoken": chunk.get("text", ""),
+                                }
+                            )
+            except Exception:
+                if translation_task and not translation_task.done():
+                    translation_task.cancel()
+                raise
+            if not raw_boundaries:
+                estimated_seconds = max(2.0, len(text) / 5.0)
+                raw_boundaries = [{"start": 0.0, "end": estimated_seconds, "spoken": tts_text}]
+
         if not mp3_path.exists() or mp3_path.stat().st_size == 0:
-            raise gr.Error("没有生成到音频，请检查网络、代理或音色设置。")
-        if not raw_boundaries:
-            estimated_seconds = max(2.0, len(text) / 5.0)
-            raw_boundaries = [{"start": 0.0, "end": estimated_seconds, "spoken": tts_text}]
+            raise gr.Error("没有生成到音频，请检查所选 TTS 后端、依赖或网络设置。")
         _save_audio_cache(cache_key, mp3_path, raw_boundaries)
 
     # Defensive fallback: an unusual stream may contain no audio packet callback
@@ -1165,10 +1325,10 @@ async def synthesize(
 
     # First yield: the user can listen/download immediately. The ZIP may follow
     # shortly after; slow translation no longer blocks the core TTS experience.
-    cache_label = "缓存命中" if cache_hit else "在线生成"
+    cache_label = "缓存命中" if cache_hit else ("本地生成" if tts_backend == "melo" else "在线生成")
     early_meta = (
         f"{len(text)} 字符 · {len(cues)} 个字幕段 · TTS {cache_label} · "
-        f"纠音 {pronunciation_hits} 处 · {html.escape(pronunciation_provider)}"
+        f"后端 {'MeloTTS' if tts_backend == 'melo' else 'Edge-TTS'} · 纠音 {pronunciation_hits} 处 · {html.escape(pronunciation_provider)}"
     )
     yield (
         str(mp3_path),
@@ -1228,11 +1388,14 @@ async def synthesize(
         "app": APP_NAME,
         "version": APP_VERSION,
         "job_id": job_id,
+        "tts_backend": tts_backend,
         "voice": voice,
         "style": style,
         "rate": rate,
         "pitch": pitch,
         "volume": volume,
+        "melotts_speed": round(_melotts_speed(rate_value), 3) if tts_backend == "melo" else None,
+        "melotts_pitch_volume_note": "MeloTTS 当前仅映射语速；音调/音量参数不直接生效" if tts_backend == "melo" else None,
         "source_language": detected,
         "audio_cache_hit": cache_hit,
         "translation_requested": bool(make_translation),
@@ -1268,7 +1431,7 @@ async def synthesize(
     final_meta = (
         f"{len(text)} 字符 · {len(cues)} 个字幕段 · 纠音 {pronunciation_hits} 处"
         f"（{html.escape(pronunciation_preview)}） · {html.escape(pronunciation_provider)} · "
-        f"翻译：{html.escape(translation_provider)} · {voice}"
+        f"翻译：{html.escape(translation_provider)} · 后端：{'MeloTTS' if tts_backend == 'melo' else 'Edge-TTS'} · {voice}"
     )
     yield (
         str(mp3_path),
@@ -1292,6 +1455,15 @@ if PYPINYIN_AVAILABLE:
         _anchor_index()
     except Exception:
         pass
+
+# Optional warm-up. Disabled by default so the lightweight Edge-TTS startup path
+# stays unchanged; enable MELOTTS_PRELOAD=true after installing MeloTTS.
+if MELOTTS_PRELOAD and _melotts_importable():
+    threading.Thread(
+        target=lambda: _get_melotts_model("ZH"),
+        name="melotts-preload",
+        daemon=True,
+    ).start()
 
 CSS = r"""
 html, body { background: #f7f8fa; }
@@ -1409,7 +1581,7 @@ with gr.Blocks(
         gr.Markdown(
             f"""
 # 🎙️ Light TTS Studio <small>v{APP_VERSION}</small>
-**手动输入 / TXT / Markdown → MP3 + 双语字幕完整包**  ·  CPU 即可部署 · 中文多音字发音增强 · 无需 TTS API Key
+**手动输入 / TXT / Markdown → MP3 + 双语字幕完整包**  ·  Edge-TTS / MeloTTS 可切换 · CPU 可部署 · 无需 TTS API Key
 """,
             elem_id="app-header",
         )
@@ -1442,6 +1614,13 @@ with gr.Blocks(
                     )
 
                 with gr.Row():
+                    tts_backend = gr.Dropdown(
+                        choices=TTS_BACKEND_CHOICES,
+                        value="edge",
+                        label="TTS 后端",
+                        scale=1,
+                        info="Edge-TTS 在线免 Key；MeloTTS 本地 CPU，首次使用需安装模型依赖。",
+                    )
                     voice = gr.Dropdown(
                         choices=VOICE_CHOICES,
                         value="zh-CN-XiaoxiaoNeural",
@@ -1473,7 +1652,7 @@ with gr.Blocks(
                         choices=PRONUNCIATION_MODE_CHOICES,
                         value="auto",
                         label="中文发音纠正",
-                        info="自动模式先做上下文读音判断，仅当语境要求“非默认读音”时才使用通用同音锚点，避免过度替换；g2pW 模式可选本地上下文模型。字幕始终保持原文。",
+                        info="Edge-TTS 使用上下文 G2P + 同音锚点；MeloTTS 直接使用其内置中文 G2P，仅保留你的自定义替换。字幕始终保持原文。",
                     )
                     pronunciation_custom = gr.Textbox(
                         label="自定义发音替换（可选）",
@@ -1522,10 +1701,17 @@ with gr.Blocks(
         gr.HTML(
             """
 <div class="footer-note">
-说明：v1.5 优先返回 MP3，再完成 ZIP；相同文本/音色/参数会命中本地音频缓存。中文自动纠音使用上下文拼音判断；只对非默认读音做同音锚点纠正，减少语义/韵律干扰；字幕始终保持原文。
+说明：v1.6 支持 Edge-TTS / MeloTTS 后端切换；相同文本/后端/音色/参数会命中本地音频缓存。Edge-TTS 保留上下文纠音层；MeloTTS 使用其内置中文 G2P。MeloTTS 当前将朗读风格中的语速映射到 speed，音调/音量不直接生效。
 </div>
 """
         )
+
+    tts_backend.change(
+        fn=update_voice_choices,
+        inputs=[tts_backend],
+        outputs=[voice],
+        api_name=False,
+    )
 
     import_file_btn.upload(
         fn=import_text_file,
@@ -1538,6 +1724,7 @@ with gr.Blocks(
         fn=synthesize,
         inputs=[
             text_input,
+            tts_backend,
             voice,
             style,
             rate,
