@@ -9,5 +9,20 @@ services:
       TTS_HOST: "0.0.0.0"
       TTS_PORT: "7860"
       OUTPUT_RETENTION_HOURS: "24"
+      MAX_UPLOAD_MB: "5"
+      MAX_TEXT_CHARS: "100000"
+      GRADIO_CONCURRENCY: "4"
+      ENABLE_AUDIO_CACHE: "true"
+      AUDIO_CACHE_MAX_FILES: "256"
+      TRANSLATE_BACKEND: "auto"
+      TRANSLATE_WORKERS: "2"
+      TRANSLATE_CONNECT_TIMEOUT: "1.0"
+      TRANSLATE_READ_TIMEOUT: "2.5"
+      TRANSLATE_TOTAL_TIMEOUT: "3.0"
+      TRANSLATE_GRACE_AFTER_TTS: "0.9"
+      TRANSLATE_BATCH_MAX_CHARS: "3200"
+      # EDGE_TTS_PROXY: "http://host.docker.internal:7890"
+      # TRANSLATE_PROXY: "http://host.docker.internal:7890"
     volumes:
       - ./outputs:/app/outputs
+      - ./cache:/app/.cache

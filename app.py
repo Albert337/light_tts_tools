@@ -1,31 +1,98 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import json
+import functools
+import hashlib
+import importlib.util
 import os
 import re
 import shutil
+import threading
 import time
 import uuid
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Iterable
 
 import edge_tts
 import gradio as gr
-from deep_translator import GoogleTranslator
+import requests
+from bs4 import BeautifulSoup
+
+try:
+    from pypinyin import Style as PinyinStyle
+    from pypinyin import lazy_pinyin
+    from pypinyin.constants import PINYIN_DICT
+    from pypinyin.contrib.tone_convert import to_tone3
+    PYPINYIN_AVAILABLE = True
+    try:
+        from pypinyin_dict.phrase_pinyin_data import cc_cedict as _pinyin_cc_cedict
+        _pinyin_cc_cedict.load()
+        PYPINYIN_EXTENDED_DICT = True
+    except Exception:
+        PYPINYIN_EXTENDED_DICT = False
+except ImportError:
+    PYPINYIN_AVAILABLE = False
+    PYPINYIN_EXTENDED_DICT = False
+    PinyinStyle = None
+    PINYIN_DICT = {}
+    lazy_pinyin = None
+    to_tone3 = None
 
 
 APP_NAME = "Light TTS Studio"
+APP_VERSION = "1.5.0"
 BASE_DIR = Path(__file__).resolve().parent
 OUTPUT_DIR = BASE_DIR / "outputs"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+CACHE_DIR = BASE_DIR / ".cache" / "audio"
+CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 HOST = os.getenv("TTS_HOST", "0.0.0.0")
 PORT = int(os.getenv("TTS_PORT", "7860"))
 SHARE = os.getenv("TTS_SHARE", "false").lower() in {"1", "true", "yes", "on"}
 RETENTION_HOURS = int(os.getenv("OUTPUT_RETENTION_HOURS", "24"))
+MAX_TEXT_CHARS = max(1, int(os.getenv("MAX_TEXT_CHARS", "100000")))
+MAX_UPLOAD_MB = max(0.1, float(os.getenv("MAX_UPLOAD_MB", "5")))
+MAX_UPLOAD_BYTES = int(MAX_UPLOAD_MB * 1024 * 1024)
 EDGE_TTS_PROXY = os.getenv("EDGE_TTS_PROXY") or None
+
+# Subtitle translation does NOT require a paid API key.
+# auto  : prefer local Argos models when installed, otherwise use key-free web translation
+# web   : use key-free Google web endpoints only
+# argos : use local Argos models only (one-time model installation required)
+TRANSLATE_BACKEND = os.getenv("TRANSLATE_BACKEND", "auto").strip().lower()
+if TRANSLATE_BACKEND not in {"auto", "web", "argos"}:
+    TRANSLATE_BACKEND = "auto"
+TRANSLATE_PROXY = os.getenv("TRANSLATE_PROXY") or None
+TRANSLATE_CONNECT_TIMEOUT = float(os.getenv("TRANSLATE_CONNECT_TIMEOUT", "1.0"))
+TRANSLATE_READ_TIMEOUT = float(os.getenv("TRANSLATE_READ_TIMEOUT", "2.5"))
+TRANSLATE_TOTAL_TIMEOUT = float(os.getenv("TRANSLATE_TOTAL_TIMEOUT", "3.0"))
+TRANSLATE_GRACE_AFTER_TTS = float(os.getenv("TRANSLATE_GRACE_AFTER_TTS", "0.9"))
+TRANSLATE_BATCH_MAX_CHARS = max(256, int(os.getenv("TRANSLATE_BATCH_MAX_CHARS", "3200")))
+TRANSLATE_WORKERS = max(1, int(os.getenv("TRANSLATE_WORKERS", "2")))
+GRADIO_CONCURRENCY = max(1, int(os.getenv("GRADIO_CONCURRENCY", "4")))
+ENABLE_AUDIO_CACHE = os.getenv("ENABLE_AUDIO_CACHE", "true").lower() in {"1", "true", "yes", "on"}
+AUDIO_CACHE_MAX_FILES = max(16, int(os.getenv("AUDIO_CACHE_MAX_FILES", "256")))
+G2PW_MODEL_DIR = os.getenv("G2PW_MODEL_DIR", "").strip()
+G2PW_BERT_DIR = os.getenv("G2PW_BERT_DIR", "").strip()
+GOOGLE_TRANSLATE_JSON = os.getenv(
+    "GOOGLE_TRANSLATE_JSON_URL", "https://translate.googleapis.com/translate_a/single"
+)
+GOOGLE_TRANSLATE_MOBILE = os.getenv(
+    "GOOGLE_TRANSLATE_URL", "https://translate.google.com/m"
+)
+
+TRANSLATE_POOL = ThreadPoolExecutor(
+    max_workers=TRANSLATE_WORKERS,
+    thread_name_prefix="tts-translate",
+)
+_TRANSLATOR_LOCAL = threading.local()
+_CLEANUP_LOCK = threading.Lock()
+_LAST_CLEANUP = 0.0
 
 VOICE_CHOICES = [
     ("中文 · 晓晓 · 女声", "zh-CN-XiaoxiaoNeural"),
@@ -48,19 +115,54 @@ STYLE_PRESETS = {
     "快速解说": {"rate": 20, "pitch": 2, "volume": 3},
 }
 
+# Pronunciation strategy in v1.5:
+# 1) pypinyin selects the context-sensitive reading for each character.
+# 2) only characters that are truly polyphonic are considered.
+# 3) the selected pinyin is converted to a same-sounding *monophonic* Chinese
+#    anchor character for the audio-only Edge TTS input. Subtitles stay original.
+# This removes the need to maintain a large phrase -> alias dictionary by hand.
+# Optional g2pW can replace pypinyin's context decision when local model paths
+# are configured, while the same anchor layer is reused.
+PRONUNCIATION_MODE_CHOICES = [
+    ("自动纠音 · 轻量上下文（推荐）", "auto"),
+    ("智能 G2P · g2pW（可选模型）", "g2pw"),
+    ("仅自定义替换", "custom"),
+    ("关闭发音纠正", "off"),
+]
+
+# A small preference list is used only to choose a natural-looking monophonic
+# homophone from pypinyin's full character database. It is NOT a phrase dictionary.
+_COMMON_ANCHOR_PRIORITY = (
+    "的一是在不了有和人这中大为上个国我以要他时来用们生到作地于出就分对成会可主发年动同工也能下过子说产种面而方后多定"
+    "学法所民得经十三之进等部度家电力里如水化高自二理起小物现实加量都两体制机当使点从业本去把性好应开合因由其些然前"
+    "外天政四日社义事平形相全表间样与关各重线内数正心反明看原利比质气第向道命此变条结解问意建月公无系军情者最立代想"
+    "通提直题程展果料象员位入常文总次品式活设及管特件求老头基资边流路级少图山统接知较组见计手角期根论运农指区强放决"
+    "西做必战先回任取据处理世车空队南给色光门保治北造百规热领海口东导器压志金增争济油思术极交受联认共权收证改清美采"
+    "更单风切打白教速花带安场身例真务具万每目至达走积示议声报完类离华名确才科张信马节话米整元况今集温传土许步群广石"
+    "记需段研界拉林律叫究观越织装影算低持音众书布复容儿须际商验连断深难近矿千周委素技备半办青省列习响约支般史感劳便"
+    "团往历市克何除消构府称太准精值号率族维划选标写存候毛亲快效斯院查江型眼王按格养易置派层片始却专状育厂识适属圆包火住"
+)
+
+_G2PW_CONVERTER = None
+_G2PW_LOCK = threading.Lock()
+
+TRANSLATE_BACKEND_CHOICES = [
+    ("自动 · 本地优先 / 免 Key", "auto"),
+    ("免 Key 在线翻译", "web"),
+    ("离线 Argos · 需先安装模型", "argos"),
+]
+
 
 def clamp(value: int, minimum: int, maximum: int) -> int:
     return max(minimum, min(maximum, int(value)))
 
 
 def percent(value: int) -> str:
-    value = int(value)
-    return f"{value:+d}%"
+    return f"{int(value):+d}%"
 
 
 def pitch_hz(value: int) -> str:
-    value = int(value)
-    return f"{value:+d}Hz"
+    return f"{int(value):+d}Hz"
 
 
 def srt_timestamp(seconds: float) -> str:
@@ -91,48 +193,837 @@ def detect_primary_language(text: str) -> str:
     return "zh" if cjk >= latin * 0.35 else "en"
 
 
-def clean_old_outputs(retention_hours: int = RETENTION_HOURS) -> None:
-    if retention_hours <= 0:
-        return
-    cutoff = time.time() - retention_hours * 3600
-    for child in OUTPUT_DIR.iterdir():
+SUPPORTED_TEXT_EXTENSIONS = {".txt", ".text", ".md", ".markdown", ".log"}
+
+
+def decode_text_bytes(raw: bytes) -> tuple[str, str]:
+    """Decode common Chinese/English text file encodings without extra deps."""
+    if not raw:
+        return "", "utf-8"
+
+    for encoding in ("utf-8-sig", "utf-8", "gb18030", "gbk", "big5"):
         try:
-            if child.is_dir() and child.stat().st_mtime < cutoff:
-                shutil.rmtree(child, ignore_errors=True)
-        except OSError:
+            return raw.decode(encoding), encoding
+        except UnicodeDecodeError:
+            continue
+
+    return raw.decode("utf-8", errors="replace"), "utf-8-replace"
+
+
+def markdown_to_plain_text(text: str) -> str:
+    """Convert common Markdown markup to natural text for TTS reading."""
+    text = text or ""
+
+    # YAML front matter at the start of a markdown document.
+    text = re.sub(r"\A\s*---\s*\n.*?\n---\s*(?:\n|\Z)", "", text, flags=re.S)
+
+    # Images -> alt text, links -> visible label.
+    text = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"\[([^\]]+)\]\[[^\]]*\]", r"\1", text)
+
+    # Code fences / inline code: keep readable content, remove syntax markers.
+    text = re.sub(r"^\s*```[^\n]*\n?", "", text, flags=re.M)
+    text = re.sub(r"^\s*~~~[^\n]*\n?", "", text, flags=re.M)
+    text = re.sub(r"`([^`]+)`", r"\1", text)
+
+    # Headings, quotes, lists, task markers and emphasis.
+    text = re.sub(r"^\s{0,3}#{1,6}\s+", "", text, flags=re.M)
+    text = re.sub(r"^\s*>+\s?", "", text, flags=re.M)
+    text = re.sub(r"^\s*[-+*]\s+\[[ xX]\]\s+", "", text, flags=re.M)
+    text = re.sub(r"^\s*[-+*]\s+", "", text, flags=re.M)
+    text = re.sub(r"^\s*\d+[.)]\s+", "", text, flags=re.M)
+    text = re.sub(r"(\*\*|__)(.*?)\1", r"\2", text)
+    text = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"\1", text)
+    text = re.sub(r"(?<!_)_([^_\n]+)_(?!_)", r"\1", text)
+    text = re.sub(r"~~([^~]+)~~", r"\1", text)
+
+    # Horizontal rules and simple HTML tags.
+    text = re.sub(r"^\s*(?:-{3,}|\*{3,}|_{3,})\s*$", "", text, flags=re.M)
+    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.I)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = html.unescape(text)
+
+    # Preserve paragraph structure while cleaning excessive whitespace.
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.split("\n")]
+    cleaned: list[str] = []
+    previous_blank = False
+    for line in lines:
+        is_blank = not line
+        if is_blank and previous_blank:
+            continue
+        cleaned.append(line)
+        previous_blank = is_blank
+    return "\n".join(cleaned).strip()
+
+
+def read_uploaded_text(file_value) -> tuple[str, str, str]:
+    """Read a Gradio uploaded text/markdown file and return text/name/encoding."""
+    if not file_value:
+        raise gr.Error("请选择 TXT 或 Markdown 文件。")
+
+    raw_path = getattr(file_value, "name", file_value)
+    path = Path(str(raw_path))
+    suffix = path.suffix.lower()
+    if suffix not in SUPPORTED_TEXT_EXTENSIONS:
+        raise gr.Error("仅支持 .txt / .text / .md / .markdown / .log 文本文件。")
+    if not path.exists() or not path.is_file():
+        raise gr.Error("上传文件不存在或已经失效，请重新选择。")
+
+    size = path.stat().st_size
+    if size > MAX_UPLOAD_BYTES:
+        raise gr.Error(f"文件过大：当前限制 {MAX_UPLOAD_MB:g} MB。")
+
+    text, encoding = decode_text_bytes(path.read_bytes())
+    if suffix in {".md", ".markdown"}:
+        text = markdown_to_plain_text(text)
+    text = text.strip()
+
+    if not text:
+        raise gr.Error("文件中没有可朗读的文本内容。")
+    if len(text) > MAX_TEXT_CHARS:
+        raise gr.Error(
+            f"导入后共有 {len(text):,} 个字符，超过当前单次上限 {MAX_TEXT_CHARS:,}。"
+            "请拆分文件后再生成。"
+        )
+    return text, path.name, encoding
+
+
+def import_text_file(file_value):
+    text, filename, encoding = read_uploaded_text(file_value)
+    safe_name = html.escape(filename)
+    return (
+        text,
+        f'<div class="import-status success">✅ 已导入 <b>{safe_name}</b>'
+        f' · {len(text):,} 字符 · {html.escape(encoding)}</div>',
+    )
+
+
+def parse_pronunciation_rules(raw: str) -> dict[str, str]:
+    """Parse optional per-request audio-only aliases: 原词=朗读替代词."""
+    rules: dict[str, str] = {}
+    if not (raw or "").strip():
+        return rules
+    for line_no, original_line in enumerate(raw.splitlines(), start=1):
+        line = original_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=>" in line:
+            source, replacement = line.split("=>", 1)
+        elif "=" in line:
+            source, replacement = line.split("=", 1)
+        else:
+            raise ValueError(f"发音规则第 {line_no} 行格式错误，应为：原词=朗读替代词")
+        source, replacement = source.strip(), replacement.strip()
+        if not source or not replacement:
+            raise ValueError(f"发音规则第 {line_no} 行存在空的原词或替代词。")
+        if source == replacement:
+            continue
+        if len(source) > 80 or len(replacement) > 80:
+            raise ValueError(f"发音规则第 {line_no} 行过长，单条规则请控制在 80 字以内。")
+        rules[source] = replacement
+        if len(rules) > 200:
+            raise ValueError("自定义发音规则最多 200 条。")
+    return rules
+
+
+def apply_pronunciation_rules(
+    text: str, rules: dict[str, str]
+) -> tuple[str, list[dict[str, object]]]:
+    """Apply custom aliases longest-first without replacement cascades."""
+    if not text or not rules:
+        return text, []
+    keys = sorted(rules, key=lambda item: (-len(item), item))
+    pattern = re.compile("|".join(re.escape(item) for item in keys))
+    counts: dict[str, int] = {}
+
+    def repl(match: re.Match) -> str:
+        source = match.group(0)
+        counts[source] = counts.get(source, 0) + 1
+        return rules[source]
+
+    spoken = pattern.sub(repl, text)
+    applied = [
+        {
+            "source": source,
+            "replacement": rules[source],
+            "count": counts[source],
+            "method": "custom",
+        }
+        for source in keys
+        if source in counts
+    ]
+    return spoken, applied
+
+
+def restore_pronunciation_aliases(
+    spoken_text: str, applied_rules: list[dict[str, object]]
+) -> str:
+    """Compatibility helper for tests/custom aliases; v1.5 subtitles use originals by index."""
+    if not spoken_text or not applied_rules:
+        return spoken_text
+    reverse: dict[str, str] = {}
+    for item in applied_rules:
+        source = str(item.get("source", ""))
+        replacement = str(item.get("replacement", ""))
+        if source and replacement and replacement not in reverse:
+            reverse[replacement] = source
+    if not reverse:
+        return spoken_text
+    keys = sorted(reverse, key=lambda item: (-len(item), item))
+    pattern = re.compile("|".join(re.escape(item) for item in keys))
+    return pattern.sub(lambda match: reverse[match.group(0)], spoken_text)
+
+
+def _normalize_pinyin3(value: str) -> str:
+    value = (value or "").strip().lower().replace("u:", "v").replace("ü", "v")
+    if not value:
+        return value
+    if to_tone3 is not None and not re.search(r"[1-5]$", value):
+        try:
+            value = to_tone3(value, neutral_tone_with_five=True)
+        except Exception:
             pass
+    return value.replace("ü", "v")
 
 
-def _translate_batch_sync(texts: list[str], target: str) -> list[str]:
-    if not texts:
+@functools.lru_cache(maxsize=8192)
+def _char_all_readings(ch: str) -> tuple[str, ...]:
+    """Read every dictionary pronunciation of one character without phrase context."""
+    if not PYPINYIN_AVAILABLE or len(ch) != 1:
+        return ()
+    raw = PINYIN_DICT.get(ord(ch))
+    if not raw:
+        return ()
+    values: list[str] = []
+    for item in str(raw).split(","):
+        py = _normalize_pinyin3(item)
+        if py and py not in values:
+            values.append(py)
+    return tuple(values)
+
+
+@functools.lru_cache(maxsize=1)
+def _anchor_index() -> dict[str, tuple[str, ...]]:
+    """Build pinyin -> monophonic Chinese anchors once from pypinyin's character DB."""
+    if not PYPINYIN_AVAILABLE:
+        return {}
+    priority = {ch: i for i, ch in enumerate(_COMMON_ANCHOR_PRIORITY)}
+    values: dict[str, list[tuple[tuple[int, int], str]]] = {}
+    for code, raw in PINYIN_DICT.items():
+        try:
+            ch = chr(int(code))
+        except Exception:
+            continue
+        if not ("\u3400" <= ch <= "\u9fff"):
+            continue
+        readings = []
+        for item in str(raw).split(","):
+            py = _normalize_pinyin3(item)
+            if py and py not in readings:
+                readings.append(py)
+        if len(readings) != 1:
+            continue
+        py = readings[0]
+        # Prefer common characters; otherwise prefer basic CJK over Extension A.
+        score = (
+            0 if ch in priority else 1,
+            priority.get(ch, int(code)),
+        )
+        values.setdefault(py, []).append((score, ch))
+    result: dict[str, tuple[str, ...]] = {}
+    for py, candidates in values.items():
+        candidates.sort(key=lambda item: item[0])
+        result[py] = tuple(ch for _, ch in candidates[:12])
+    return result
+
+
+def _choose_anchor(pinyin3: str, original: str) -> str | None:
+    for ch in _anchor_index().get(_normalize_pinyin3(pinyin3), ()):
+        if ch != original:
+            return ch
+    return None
+
+
+def _pypinyin_context_readings(text: str) -> tuple[list[str | None], str]:
+    if not PYPINYIN_AVAILABLE or lazy_pinyin is None or PinyinStyle is None:
+        return [None] * len(text), "pypinyin 未安装"
+    try:
+        values = lazy_pinyin(
+            text,
+            style=PinyinStyle.TONE3,
+            neutral_tone_with_five=True,
+            tone_sandhi=False,
+            errors=lambda chars: list(chars),
+        )
+    except Exception:
+        return [None] * len(text), "pypinyin 解析失败"
+    if len(values) != len(text):
+        return [None] * len(text), "pypinyin 对齐失败"
+    normalized = [
+        _normalize_pinyin3(value) if re.match(r"^[A-Za-züÜvV].*", str(value)) else None
+        for value in values
+    ]
+    provider = "pypinyin + CC-CEDICT" if PYPINYIN_EXTENDED_DICT else "pypinyin"
+    return normalized, provider
+
+
+def _g2pw_context_readings(text: str) -> tuple[list[str | None] | None, str]:
+    """Optional model-based polyphone disambiguation. Never auto-downloads models."""
+    global _G2PW_CONVERTER
+    if not G2PW_MODEL_DIR or not G2PW_BERT_DIR:
+        return None, "g2pW 未配置模型路径"
+    if importlib.util.find_spec("g2pw") is None:
+        return None, "g2pW 未安装"
+    try:
+        with _G2PW_LOCK:
+            if _G2PW_CONVERTER is None:
+                from g2pw import G2PWConverter
+
+                _G2PW_CONVERTER = G2PWConverter(
+                    model_dir=G2PW_MODEL_DIR,
+                    model_source=G2PW_BERT_DIR,
+                    style="pinyin",
+                    enable_non_tradional_chinese=True,
+                )
+        result = _G2PW_CONVERTER(text)
+        row = result[0] if result and isinstance(result, list) else None
+        if row is None or len(row) != len(text):
+            return None, "g2pW 对齐失败"
+        values = [(_normalize_pinyin3(x) if x else None) for x in row]
+        return values, "g2pW 上下文模型"
+    except Exception as exc:
+        return None, f"g2pW 不可用：{type(exc).__name__}"
+
+
+def _find_custom_spans(text: str, rules: dict[str, str]) -> list[tuple[int, int, str, str]]:
+    """Return non-overlapping longest-first custom edits in source coordinates."""
+    if not text or not rules:
+        return []
+    keys = sorted(rules, key=lambda item: (-len(item), item))
+    pattern = re.compile("|".join(re.escape(item) for item in keys))
+    return [
+        (m.start(), m.end(), m.group(0), rules[m.group(0)])
+        for m in pattern.finditer(text)
+    ]
+
+
+def _index_in_spans(index: int, spans: list[tuple[int, int, str, str]]) -> bool:
+    return any(start <= index < end for start, end, _, _ in spans)
+
+
+def prepare_pronunciation_text(
+    text: str,
+    mode: str,
+    custom_raw: str,
+) -> tuple[str, list[dict[str, object]], str]:
+    """Build audio-only text using context G2P + generic monophonic anchors.
+
+    Unlike v1.4, this does not need a phrase-level built-in correction dictionary.
+    """
+    mode = (mode or "auto").strip().lower()
+    if mode not in {"auto", "g2pw", "custom", "off"}:
+        mode = "auto"
+    custom_rules = parse_pronunciation_rules(custom_raw)
+    if mode == "off":
+        return text, [], "关闭"
+
+    custom_spans = _find_custom_spans(text, custom_rules)
+    edits: list[tuple[int, int, str, str, str, str | None]] = []
+    for start, end, source, replacement in custom_spans:
+        edits.append((start, end, source, replacement, "custom", None))
+
+    provider = "仅自定义"
+    if mode in {"auto", "g2pw"}:
+        readings: list[str | None] | None = None
+        if mode == "g2pw":
+            readings, provider = _g2pw_context_readings(text)
+        if readings is None:
+            readings, provider = _pypinyin_context_readings(text)
+            if mode == "g2pw" and not provider.startswith("pypinyin 未"):
+                provider += "（g2pW 不可用时回退）"
+
+        for index, ch in enumerate(text):
+            if _index_in_spans(index, custom_spans):
+                continue
+            if not ("\u3400" <= ch <= "\u9fff"):
+                continue
+            all_readings = _char_all_readings(ch)
+            if len(all_readings) <= 1:
+                continue
+            chosen = readings[index] if index < len(readings) else None
+            if not chosen or chosen not in all_readings:
+                continue
+            # Conservative correction: only force a homophone anchor when the
+            # context resolver selects a non-default reading. If the selected
+            # reading is already the character's default, keep the original
+            # character so Edge-TTS sees natural lexical context and prosody.
+            # This avoids the over-correction/unnatural phrasing seen in v1.4.
+            if chosen == all_readings[0]:
+                continue
+            anchor = _choose_anchor(chosen, ch)
+            if not anchor:
+                continue
+            edits.append((index, index + 1, ch, anchor, provider, chosen))
+
+    if not edits:
+        return text, [], provider
+    edits.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+    output: list[str] = []
+    applied: list[dict[str, object]] = []
+    cursor = 0
+    for start, end, source, replacement, method, pinyin3 in edits:
+        if start < cursor:
+            continue
+        output.append(text[cursor:start])
+        output.append(replacement)
+        applied.append(
+            {
+                "source": source,
+                "replacement": replacement,
+                "count": 1,
+                "method": method,
+                "pinyin": pinyin3,
+                "start": start,
+                "end": end,
+            }
+        )
+        cursor = end
+    output.append(text[cursor:])
+    return "".join(output), applied, provider
+
+
+def pronunciation_summary(applied_rules: list[dict[str, object]]) -> tuple[int, str]:
+    total = sum(int(item.get("count", 0)) for item in applied_rules)
+    if not applied_rules:
+        return 0, "未触发"
+    preview_items = []
+    for item in applied_rules[:6]:
+        py = f"/{item.get('pinyin')}" if item.get("pinyin") else ""
+        preview_items.append(f"{item['source']}→{item['replacement']}{py}")
+    preview = "；".join(preview_items)
+    if len(applied_rules) > 6:
+        preview += f"；另 {len(applied_rules) - 6} 处"
+    return total, preview
+
+
+def split_sentences(text: str, max_chars: int = 1800) -> list[str]:
+    """Fast best-effort sentence split used only to prefetch translation.
+
+    Edge TTS remains the source of truth for subtitle timestamps. This splitter
+    lets translation start at the same time as TTS instead of afterwards.
+    """
+    text = (text or "").strip()
+    if not text:
         return []
 
-    translator = GoogleTranslator(source="auto", target=target)
+    parts = re.split(
+        r"(?<=[。！？!?；;])\s*|(?<=[.!?])\s+(?=[\"'“‘(（A-Z0-9])|\n+",
+        text,
+    )
+    parts = [p.strip() for p in parts if p and p.strip()]
+
+    chunks: list[str] = []
+    for part in parts:
+        if len(part) <= max_chars:
+            chunks.append(part)
+            continue
+        for start in range(0, len(part), max_chars):
+            piece = part[start : start + max_chars].strip()
+            if piece:
+                chunks.append(piece)
+    return chunks or [text]
+
+
+def _normalize_text(text: str) -> str:
+    return re.sub(r"\s+", "", (text or "").strip())
+
+
+def clean_old_outputs(retention_hours: int = RETENTION_HOURS) -> None:
+    """Throttle cleanup so every request does not rescan the whole output tree."""
+    global _LAST_CLEANUP
+    if retention_hours <= 0:
+        return
+
+    now = time.time()
+    if now - _LAST_CLEANUP < 3600:
+        return
+
+    with _CLEANUP_LOCK:
+        if now - _LAST_CLEANUP < 3600:
+            return
+        cutoff = now - retention_hours * 3600
+        for child in OUTPUT_DIR.iterdir():
+            try:
+                if child.is_dir() and child.stat().st_mtime < cutoff:
+                    shutil.rmtree(child, ignore_errors=True)
+            except OSError:
+                pass
+        _LAST_CLEANUP = now
+
+
+def _get_translate_session() -> requests.Session:
+    session = getattr(_TRANSLATOR_LOCAL, "session", None)
+    if session is None:
+        session = requests.Session()
+        session.headers.update(
+            {
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/128.0 Safari/537.36"
+                )
+            }
+        )
+        _TRANSLATOR_LOCAL.session = session
+    return session
+
+
+def _request_proxies():
+    if not TRANSLATE_PROXY:
+        return None
+    return {"http": TRANSLATE_PROXY, "https": TRANSLATE_PROXY}
+
+
+def _google_json_translate(text: str, target: str) -> tuple[str, bool]:
+    """Key-free Google web translation endpoint.
+
+    This is not Google Cloud Translation API and does not use an API key.
+    It is intentionally treated as a best-effort online fallback.
+    """
     try:
-        translated = translator.translate_batch(texts)
-        if isinstance(translated, list) and len(translated) == len(texts):
-            return [str(item) if item else src for item, src in zip(translated, texts)]
-    except Exception:
-        pass
+        response = _get_translate_session().get(
+            GOOGLE_TRANSLATE_JSON,
+            params={
+                "client": "gtx",
+                "sl": "auto",
+                "tl": target,
+                "dt": "t",
+                "q": text,
+            },
+            proxies=_request_proxies(),
+            timeout=(TRANSLATE_CONNECT_TIMEOUT, TRANSLATE_READ_TIMEOUT),
+        )
+        response.raise_for_status()
+        payload = response.json()
+        rows = payload[0] if isinstance(payload, list) and payload else []
+        translated = "".join(
+            str(row[0]) for row in rows
+            if isinstance(row, list) and row and row[0]
+        ).strip()
+        return (translated or text), bool(translated)
+    except (requests.RequestException, ValueError, TypeError, OSError):
+        return text, False
 
-    results: list[str] = []
-    for text in texts:
+
+def _google_mobile_translate(text: str, target: str) -> tuple[str, bool]:
+    """Second key-free web fallback using Google's mobile HTML page."""
+    try:
+        response = _get_translate_session().get(
+            GOOGLE_TRANSLATE_MOBILE,
+            params={"sl": "auto", "tl": target, "q": text},
+            proxies=_request_proxies(),
+            timeout=(TRANSLATE_CONNECT_TIMEOUT, TRANSLATE_READ_TIMEOUT),
+        )
+        response.raise_for_status()
+        soup = BeautifulSoup(response.text, "html.parser")
+        element = soup.find("div", {"class": "result-container"})
+        if element is None:
+            element = soup.find("div", {"class": "t0"})
+        if element is None:
+            return text, False
+        translated = html.unescape(element.get_text(strip=True)).strip()
+        return (translated or text), bool(translated)
+    except (requests.RequestException, ValueError, OSError):
+        return text, False
+
+
+_ARGOS_TRANSLATOR_CACHE: dict[tuple[str, str], object] = {}
+_ARGOS_TRANSLATOR_LOCK = threading.Lock()
+_ARGOS_INFER_LOCK = threading.Lock()
+_BATCH_MARKER_RE = re.compile(r"⟦(\d{4})⟧")
+
+
+def _get_argos_translator(target: str):
+    source_code = "zh" if target.startswith("en") else "en"
+    target_code = "en" if target.startswith("en") else "zh"
+    key = (source_code, target_code)
+    with _ARGOS_TRANSLATOR_LOCK:
+        if key in _ARGOS_TRANSLATOR_CACHE:
+            return _ARGOS_TRANSLATOR_CACHE[key]
         try:
-            value = translator.translate(text)
-            results.append(value or text)
+            import argostranslate.translate as argos_translate
+
+            installed_languages = argos_translate.get_installed_languages()
+            source_lang = next((x for x in installed_languages if x.code == source_code), None)
+            target_lang = next((x for x in installed_languages if x.code == target_code), None)
+            translator = source_lang.get_translation(target_lang) if source_lang and target_lang else None
         except Exception:
-            results.append(text)
-    return results
+            translator = None
+        _ARGOS_TRANSLATOR_CACHE[key] = translator
+        return translator
 
 
-async def translate_batch(texts: list[str], target: str) -> list[str]:
-    return await asyncio.to_thread(_translate_batch_sync, texts, target)
+def _pack_translation_segments(segments: list[str]) -> str:
+    return "\n".join(f"⟦{index:04d}⟧{text}" for index, text in enumerate(segments))
+
+
+def _unpack_translation_segments(text: str, count: int) -> list[str] | None:
+    matches = list(_BATCH_MARKER_RE.finditer(text or ""))
+    if len(matches) != count:
+        return None
+    values: list[str | None] = [None] * count
+    for idx, match in enumerate(matches):
+        key = int(match.group(1))
+        if key < 0 or key >= count or values[key] is not None:
+            return None
+        start = match.end()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+        values[key] = text[start:end].strip()
+    if any(value is None for value in values):
+        return None
+    return [str(value) for value in values]
+
+
+def _split_translation_batches(segments: list[str]) -> list[list[str]]:
+    batches: list[list[str]] = []
+    current: list[str] = []
+    current_chars = 0
+    for segment in segments:
+        extra = len(segment) + 8
+        if current and current_chars + extra > TRANSLATE_BATCH_MAX_CHARS:
+            batches.append(current)
+            current, current_chars = [], 0
+        current.append(segment)
+        current_chars += extra
+    if current:
+        batches.append(current)
+    return batches
+
+
+def _translate_batch_web_sync(segments: list[str], target: str) -> tuple[list[str], bool, str]:
+    """Translate many subtitle segments with one network request whenever possible."""
+    packed = _pack_translation_segments(segments)
+    translated, ok = _google_json_translate(packed, target)
+    if ok:
+        parsed = _unpack_translation_segments(translated, len(segments))
+        if parsed is not None:
+            return parsed, True, "免 Key 在线·批量"
+    translated, ok = _google_mobile_translate(packed, target)
+    if ok:
+        parsed = _unpack_translation_segments(translated, len(segments))
+        if parsed is not None:
+            return parsed, True, "免 Key 在线·批量"
+    return list(segments), False, "免 Key 在线不可用"
+
+
+def _translate_batch_argos_sync(segments: list[str], target: str) -> tuple[list[str], bool, str]:
+    translator = _get_argos_translator(target)
+    if translator is None:
+        return list(segments), False, "Argos 未安装/缺模型"
+    translated: list[str] = []
+    try:
+        # Reuse one model and serialize Argos inference. Multiple CPU model calls
+        # from several Gradio workers usually contend for the same CPU/cache and
+        # make latency worse rather than better.
+        with _ARGOS_INFER_LOCK:
+            for text in segments:
+                value = (translator.translate(text) or "").strip()
+                translated.append(value or text)
+        return translated, True, "Argos 本地·缓存模型"
+    except Exception:
+        return list(segments), False, "Argos 翻译失败"
+
+
+@functools.lru_cache(maxsize=512)
+def _translate_batch_cached(
+    segments_key: tuple[str, ...], target: str, backend: str
+) -> tuple[tuple[str, ...], bool, str]:
+    segments = list(segments_key)
+    backend = (backend or "auto").lower()
+    if backend in {"auto", "argos"}:
+        values, ok, provider = _translate_batch_argos_sync(segments, target)
+        if ok:
+            return tuple(values), True, provider
+        if backend == "argos":
+            return tuple(segments), False, provider
+    values, ok, provider = _translate_batch_web_sync(segments, target)
+    return tuple(values), ok, provider
+
+
+def _translate_segments_sync(
+    segments: list[str], target: str, backend: str
+) -> tuple[list[str], bool, str, int]:
+    if not segments:
+        return [], True, "未调用", 0
+    output: list[str] = []
+    providers: list[str] = []
+    failures = 0
+    for batch in _split_translation_batches(segments):
+        values, ok, provider = _translate_batch_cached(tuple(batch), target, backend)
+        providers.append(provider)
+        output.extend(values)
+        if not ok:
+            failures += len(batch)
+    names = [name for name in dict.fromkeys(providers) if name]
+    return output, failures == 0, " + ".join(names), failures
+
+
+async def translate_segments_fast(
+    segments: list[str], target: str, backend: str = "auto"
+) -> tuple[list[str], bool, float, str, int]:
+    """Fast translation path: batch requests + hard total timeout."""
+    if not segments:
+        return [], True, 0.0, "未调用", 0
+    started = time.perf_counter()
+    loop = asyncio.get_running_loop()
+    future = loop.run_in_executor(
+        TRANSLATE_POOL, _translate_segments_sync, list(segments), target, backend
+    )
+    try:
+        values, ok, provider, failures = await asyncio.wait_for(
+            future, timeout=TRANSLATE_TOTAL_TIMEOUT
+        )
+    except asyncio.TimeoutError:
+        future.cancel()
+        return list(segments), False, time.perf_counter() - started, "翻译超时", len(segments)
+    return values, ok, time.perf_counter() - started, provider, failures
+
+
+def align_prefetched_translation(
+    source_segments: list[str],
+    translated_segments: list[str],
+    cues: list[dict],
+) -> tuple[list[str], bool]:
+    """Align prefetched translated sentences to Edge SentenceBoundary cues."""
+    if not cues:
+        return [], False
+
+    if len(source_segments) == len(cues) == len(translated_segments):
+        return translated_segments, True
+
+    lookup = {
+        _normalize_text(source): translated
+        for source, translated in zip(source_segments, translated_segments)
+        if _normalize_text(source)
+    }
+    aligned: list[str] = []
+    all_matched = True
+    for cue in cues:
+        key = _normalize_text(cue["text"])
+        value = lookup.get(key)
+        if value is None:
+            aligned.append(cue["text"])
+            all_matched = False
+        else:
+            aligned.append(value)
+    return aligned, all_matched
 
 
 def create_zip(files: Iterable[Path], destination: Path) -> None:
-    with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+    # MP3 is already compressed and SRT/JSON files are tiny. ZIP_STORED avoids
+    # wasting CPU recompressing media that will barely shrink.
+    with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_STORED) as archive:
         for file_path in files:
             archive.write(file_path, arcname=file_path.name)
+
+
+def _group_segments_to_count(segments: list[str], count: int) -> list[str]:
+    if count <= 0:
+        return []
+    if not segments:
+        return [""] * count
+    if len(segments) == count:
+        return list(segments)
+    if count == 1:
+        return ["".join(segments)]
+    values: list[str] = []
+    total = len(segments)
+    for index in range(count):
+        start = round(index * total / count)
+        end = round((index + 1) * total / count)
+        if end <= start:
+            end = min(total, start + 1)
+        values.append("".join(segments[start:end]).strip())
+    return values
+
+
+def _audio_cache_key(text: str, voice: str, rate: str, pitch: str, volume: str) -> str:
+    payload = json.dumps(
+        [text, voice, rate, pitch, volume], ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _audio_cache_paths(key: str) -> tuple[Path, Path]:
+    return CACHE_DIR / f"{key}.mp3", CACHE_DIR / f"{key}.json"
+
+
+def _load_audio_cache(key: str, mp3_destination: Path) -> list[dict] | None:
+    if not ENABLE_AUDIO_CACHE:
+        return None
+    cache_mp3, cache_meta = _audio_cache_paths(key)
+    try:
+        if not cache_mp3.exists() or not cache_meta.exists():
+            return None
+        payload = json.loads(cache_meta.read_text(encoding="utf-8"))
+        boundaries = payload.get("boundaries")
+        if not isinstance(boundaries, list) or not boundaries:
+            return None
+        shutil.copy2(cache_mp3, mp3_destination)
+        os.utime(cache_mp3, None)
+        os.utime(cache_meta, None)
+        return boundaries
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return None
+
+
+def _save_audio_cache(key: str, mp3_source: Path, boundaries: list[dict]) -> None:
+    if not ENABLE_AUDIO_CACHE or not mp3_source.exists() or not boundaries:
+        return
+    cache_mp3, cache_meta = _audio_cache_paths(key)
+    try:
+        shutil.copy2(mp3_source, cache_mp3)
+        cache_meta.write_text(
+            json.dumps({"boundaries": boundaries}, ensure_ascii=False), encoding="utf-8"
+        )
+        metas = sorted(CACHE_DIR.glob("*.json"), key=lambda path: path.stat().st_mtime)
+        excess = max(0, len(metas) - AUDIO_CACHE_MAX_FILES)
+        for meta in metas[:excess]:
+            audio = meta.with_suffix(".mp3")
+            meta.unlink(missing_ok=True)
+            audio.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _status_html(
+    title: str,
+    *,
+    total_seconds: float | None = None,
+    tts_seconds: float | None = None,
+    translation_seconds: float | None = None,
+    package_seconds: float | None = None,
+    meta: str = "",
+) -> str:
+    metrics = []
+    if total_seconds is not None:
+        metrics.append(("总耗时", f"{total_seconds:.2f}s"))
+    if tts_seconds is not None:
+        metrics.append(("音频就绪", f"{tts_seconds:.2f}s"))
+    if translation_seconds is not None:
+        metrics.append(("翻译", f"{translation_seconds:.2f}s"))
+    if package_seconds is not None:
+        metrics.append(("打包", f"{package_seconds:.2f}s"))
+    metric_html = "".join(f"<div><b>{k}</b><span>{v}</span></div>" for k, v in metrics)
+    return f"""
+<div class="status-card">
+  <div class="status-title">{title}</div>
+  <div class="metric-grid">{metric_html}</div>
+  <div class="status-meta">{meta}</div>
+</div>
+"""
 
 
 async def synthesize(
@@ -144,19 +1035,26 @@ async def synthesize(
     custom_volume: int,
     source_language: str,
     make_translation: bool,
+    pronunciation_mode: str,
+    pronunciation_custom: str,
+    translate_backend: str,
 ):
+    """Two-stage generator: return MP3 first, then finish subtitle ZIP.
+
+    The critical path is only Edge TTS (or the local audio cache). Translation
+    is batched and allowed only a short grace period after audio is ready.
+    """
+    total_started = time.perf_counter()
     text = (text or "").strip()
     if not text:
         raise gr.Error("请输入需要朗读的文本。")
-    if len(text) > 100_000:
-        raise gr.Error("单次文本建议不超过 100,000 字符，请拆分后生成。")
+    if len(text) > MAX_TEXT_CHARS:
+        raise gr.Error(f"单次文本不超过 {MAX_TEXT_CHARS:,} 字符，请拆分后生成。")
 
     clean_old_outputs()
-
     job_id = time.strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:6]
     job_dir = OUTPUT_DIR / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
-
     mp3_path = job_dir / "speech.mp3"
     original_srt_path = job_dir / "subtitle_original.srt"
     zh_srt_path = job_dir / "subtitle_zh.srt"
@@ -168,74 +1066,167 @@ async def synthesize(
     rate_value = clamp(preset["rate"] + int(custom_rate), -50, 100)
     pitch_value = clamp(preset["pitch"] + int(custom_pitch), -50, 50)
     volume_value = clamp(preset["volume"] + int(custom_volume), -50, 50)
+    rate, pitch, volume = percent(rate_value), pitch_hz(pitch_value), percent(volume_value)
 
-    rate = percent(rate_value)
-    pitch = pitch_hz(pitch_value)
-    volume = percent(volume_value)
-
-    communicate = edge_tts.Communicate(
-        text=text,
-        voice=voice,
-        rate=rate,
-        pitch=pitch,
-        volume=volume,
-        boundary="SentenceBoundary",
-        proxy=EDGE_TTS_PROXY,
+    detected = (
+        detect_primary_language(text)
+        if source_language == "自动判断"
+        else ("zh" if source_language == "中文" else "en")
     )
 
-    cues: list[dict] = []
-    with mp3_path.open("wb") as audio_file:
-        async for chunk in communicate.stream():
-            if chunk["type"] == "audio":
-                audio_file.write(chunk["data"])
-            elif chunk["type"] == "SentenceBoundary":
-                start = chunk["offset"] / 10_000_000
-                duration = chunk["duration"] / 10_000_000
-                cues.append(
-                    {
-                        "start": start,
-                        "end": start + duration,
-                        "text": chunk["text"].strip(),
-                    }
-                )
+    pronunciation_started = time.perf_counter()
+    try:
+        if detected == "zh":
+            tts_text, applied_pronunciations, pronunciation_provider = prepare_pronunciation_text(
+                text, pronunciation_mode, pronunciation_custom
+            )
+        else:
+            tts_text, applied_pronunciations, pronunciation_provider = text, [], "非中文跳过"
+    except ValueError as exc:
+        raise gr.Error(str(exc)) from exc
+    pronunciation_seconds = time.perf_counter() - pronunciation_started
+    pronunciation_hits, pronunciation_preview = pronunciation_summary(applied_pronunciations)
 
-    if not mp3_path.exists() or mp3_path.stat().st_size == 0:
-        raise gr.Error("没有生成到音频，请检查网络、代理或音色设置。")
+    source_segments = split_sentences(text)
+    target_language = "en" if detected == "zh" else "zh-CN"
+    translation_task = None
+    translation_started_at = None
 
-    # Extremely defensive fallback: normal service responses provide sentence boundaries.
-    if not cues:
-        cues = [{"start": 0.0, "end": 5.0, "text": text}]
+    def start_translation_task():
+        nonlocal translation_task, translation_started_at
+        if make_translation and translation_task is None:
+            translation_started_at = time.perf_counter()
+            translation_task = asyncio.create_task(
+                translate_segments_fast(source_segments, target_language, translate_backend)
+            )
 
+    tts_started = time.perf_counter()
+    cache_key = _audio_cache_key(tts_text, voice, rate, pitch, volume)
+    raw_boundaries = _load_audio_cache(cache_key, mp3_path)
+    cache_hit = raw_boundaries is not None
+
+    # If audio is cached there is no TTS handshake to protect, so translation can
+    # start immediately. For a cache miss we wait for the first audio packet,
+    # prioritizing Edge-TTS connection establishment and time-to-first-audio.
+    if cache_hit:
+        start_translation_task()
+
+    if raw_boundaries is None:
+        communicate = edge_tts.Communicate(
+            text=tts_text,
+            voice=voice,
+            rate=rate,
+            pitch=pitch,
+            volume=volume,
+            boundary="SentenceBoundary",
+            proxy=EDGE_TTS_PROXY,
+        )
+        raw_boundaries = []
+        try:
+            with mp3_path.open("wb") as audio_file:
+                async for chunk in communicate.stream():
+                    if chunk["type"] == "audio":
+                        audio_file.write(chunk["data"])
+                        start_translation_task()
+                    elif chunk["type"] == "SentenceBoundary":
+                        raw_boundaries.append(
+                            {
+                                "start": chunk["offset"] / 10_000_000,
+                                "end": (chunk["offset"] + chunk["duration"]) / 10_000_000,
+                                "spoken": chunk.get("text", ""),
+                            }
+                        )
+        except Exception:
+            if translation_task and not translation_task.done():
+                translation_task.cancel()
+            raise
+        if not mp3_path.exists() or mp3_path.stat().st_size == 0:
+            raise gr.Error("没有生成到音频，请检查网络、代理或音色设置。")
+        if not raw_boundaries:
+            estimated_seconds = max(2.0, len(text) / 5.0)
+            raw_boundaries = [{"start": 0.0, "end": estimated_seconds, "spoken": tts_text}]
+        _save_audio_cache(cache_key, mp3_path, raw_boundaries)
+
+    # Defensive fallback: an unusual stream may contain no audio packet callback
+    # before completion; still start subtitle translation after TTS completes.
+    start_translation_task()
+
+    tts_seconds = time.perf_counter() - tts_started
+    original_for_boundaries = _group_segments_to_count(source_segments, len(raw_boundaries))
+    cues = [
+        {
+            "start": float(boundary["start"]),
+            "end": float(boundary["end"]),
+            "text": original_for_boundaries[index] or text,
+        }
+        for index, boundary in enumerate(raw_boundaries)
+    ]
     write_srt(cues, original_srt_path)
 
-    detected = detect_primary_language(text) if source_language == "自动判断" else (
-        "zh" if source_language == "中文" else "en"
+    # First yield: the user can listen/download immediately. The ZIP may follow
+    # shortly after; slow translation no longer blocks the core TTS experience.
+    cache_label = "缓存命中" if cache_hit else "在线生成"
+    early_meta = (
+        f"{len(text)} 字符 · {len(cues)} 个字幕段 · TTS {cache_label} · "
+        f"纠音 {pronunciation_hits} 处 · {html.escape(pronunciation_provider)}"
     )
-    cue_texts = [cue["text"] for cue in cues]
+    yield (
+        str(mp3_path),
+        str(mp3_path),
+        None,
+        _status_html(
+            "✅ MP3 已就绪，可立即试听或下载；完整字幕包正在整理……",
+            tts_seconds=tts_seconds,
+            meta=early_meta,
+        ),
+    )
+
+    translation_seconds = 0.0
     translation_ok = True
+    translation_provider = "未调用"
+    translation_failures = 0
+    translated_segments = list(source_segments)
 
+    if make_translation and translation_task is not None:
+        try:
+            if translation_task.done():
+                result = await translation_task
+            else:
+                result = await asyncio.wait_for(
+                    asyncio.shield(translation_task),
+                    timeout=max(0.05, TRANSLATE_GRACE_AFTER_TTS),
+                )
+            (
+                translated_segments,
+                translation_ok,
+                translation_seconds,
+                translation_provider,
+                translation_failures,
+            ) = result
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            if not translation_task.done():
+                translation_task.cancel()
+            translation_seconds = (
+                time.perf_counter() - translation_started_at if translation_started_at else 0.0
+            )
+            translation_ok = False
+            translation_provider = "极速模式超时"
+            translation_failures = len(source_segments)
+            translated_segments = list(source_segments)
+
+    cue_originals = [cue["text"] for cue in cues]
+    translated_for_boundaries = _group_segments_to_count(translated_segments, len(cues))
     if detected == "zh":
-        zh_texts = cue_texts
-        if make_translation:
-            en_texts = await translate_batch(cue_texts, "en")
-            translation_ok = any(a != b for a, b in zip(en_texts, cue_texts))
-        else:
-            en_texts = cue_texts
+        zh_texts, en_texts = cue_originals, translated_for_boundaries
     else:
-        en_texts = cue_texts
-        if make_translation:
-            zh_texts = await translate_batch(cue_texts, "zh-CN")
-            translation_ok = any(a != b for a, b in zip(zh_texts, cue_texts))
-        else:
-            zh_texts = cue_texts
+        en_texts, zh_texts = cue_originals, translated_for_boundaries
+    write_srt([{**cue, "text": value} for cue, value in zip(cues, zh_texts)], zh_srt_path)
+    write_srt([{**cue, "text": value} for cue, value in zip(cues, en_texts)], en_srt_path)
 
-    zh_cues = [{**cue, "text": value} for cue, value in zip(cues, zh_texts)]
-    en_cues = [{**cue, "text": value} for cue, value in zip(cues, en_texts)]
-    write_srt(zh_cues, zh_srt_path)
-    write_srt(en_cues, en_srt_path)
-
+    package_started = time.perf_counter()
     metadata = {
         "app": APP_NAME,
+        "version": APP_VERSION,
         "job_id": job_id,
         "voice": voice,
         "style": style,
@@ -243,131 +1234,338 @@ async def synthesize(
         "pitch": pitch,
         "volume": volume,
         "source_language": detected,
+        "audio_cache_hit": cache_hit,
         "translation_requested": bool(make_translation),
-        "translation_changed_text": bool(translation_ok) if make_translation else False,
+        "translation_backend_requested": translate_backend if make_translation else None,
+        "translation_provider_used": translation_provider if make_translation else None,
+        "translation_failed_segments": translation_failures if make_translation else 0,
+        "translation_ok": bool(translation_ok) if make_translation else None,
+        "pronunciation_mode": pronunciation_mode if detected == "zh" else "off",
+        "pronunciation_provider": pronunciation_provider,
+        "pronunciation_correction_hits": pronunciation_hits,
+        "pronunciation_corrections": applied_pronunciations,
+        "tts_text_differs_from_original": tts_text != text,
         "subtitle_cues": len(cues),
         "input_characters": len(text),
+        "timing_seconds": {
+            "pronunciation": round(pronunciation_seconds, 3),
+            "tts_ready": round(tts_seconds, 3),
+            "translation": round(translation_seconds, 3),
+        },
     }
     meta_path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
+    create_zip([mp3_path, zh_srt_path, en_srt_path, original_srt_path, meta_path], zip_path)
+    package_seconds = time.perf_counter() - package_started
+    total_seconds = time.perf_counter() - total_started
 
-    create_zip(
-        [mp3_path, zh_srt_path, en_srt_path, original_srt_path, meta_path],
-        zip_path,
-    )
-
-    translation_note = ""
+    warnings: list[str] = []
     if make_translation and not translation_ok:
-        translation_note = "\n\n⚠️ 翻译结果未发生变化，可能是翻译服务暂时不可用；MP3 与原文字幕仍然有效。"
-
-    status = (
-        f"✅ 生成完成\n\n"
-        f"- 音色：`{voice}`\n"
-        f"- 风格：**{style}**\n"
-        f"- 语速：`{rate}`\n"
-        f"- 音调：`{pitch}`\n"
-        f"- 音量：`{volume}`\n"
-        f"- 字幕段数：**{len(cues)}**\n"
-        f"- 输入字符：**{len(text)}**"
-        f"{translation_note}"
+        warnings.append(
+            "⚠️ MP3 已优先完成。双语翻译未在极速等待窗口内完成，未完成字幕保留原文；"
+            "如需稳定双语字幕，建议安装 Argos 本地模型。"
+        )
+    title = "<br>".join(warnings) if warnings else "✅ MP3 与完整 ZIP 均已生成。"
+    final_meta = (
+        f"{len(text)} 字符 · {len(cues)} 个字幕段 · 纠音 {pronunciation_hits} 处"
+        f"（{html.escape(pronunciation_preview)}） · {html.escape(pronunciation_provider)} · "
+        f"翻译：{html.escape(translation_provider)} · {voice}"
     )
-
-    return (
+    yield (
         str(mp3_path),
         str(mp3_path),
-        str(zh_srt_path),
-        str(en_srt_path),
-        str(original_srt_path),
         str(zip_path),
-        status,
+        _status_html(
+            title,
+            total_seconds=total_seconds,
+            tts_seconds=tts_seconds,
+            translation_seconds=translation_seconds,
+            package_seconds=package_seconds,
+            meta=final_meta,
+        ),
     )
 
 
-CSS = """
-.gradio-container { max-width: 1180px !important; }
-#generate-btn { min-height: 52px; font-size: 17px; }
-.footer-note { opacity: 0.75; font-size: 0.9rem; }
+# Pre-build the generic pinyin -> monophonic-anchor index during app startup,
+# so the first generation request does not pay this cost.
+if PYPINYIN_AVAILABLE:
+    try:
+        _anchor_index()
+    except Exception:
+        pass
+
+CSS = r"""
+html, body { background: #f7f8fa; }
+.gradio-container {
+    width: 100% !important;
+    max-width: none !important;
+    padding: 18px 20px 28px !important;
+}
+#app-shell {
+    width: min(1420px, calc(100vw - 40px)) !important;
+    max-width: 1420px !important;
+    margin: 0 auto !important;
+    gap: 14px !important;
+}
+#app-header {
+    padding: 2px 2px 4px 2px;
+}
+#app-header h1 { margin: 0 0 4px 0; font-size: 26px; }
+#app-header p { margin: 2px 0; opacity: .76; }
+#main-row {
+    gap: 16px !important;
+    align-items: stretch !important;
+}
+#control-panel, #result-panel {
+    border: 1px solid rgba(0,0,0,.09);
+    border-radius: 14px;
+    background: white;
+    padding: 15px !important;
+    box-shadow: 0 4px 20px rgba(0,0,0,.035);
+    min-width: 0 !important;
+}
+#control-panel { gap: 12px !important; }
+#result-panel { gap: 12px !important; }
+#text-input textarea {
+    min-height: 280px !important;
+    max-height: 42vh !important;
+    line-height: 1.65 !important;
+}
+#import-row {
+    gap: 10px !important;
+    align-items: center !important;
+    min-height: 38px;
+}
+#import-file-btn {
+    flex: 0 0 auto !important;
+    min-width: 170px !important;
+}
+#import-status {
+    min-width: 0 !important;
+    flex: 1 1 auto !important;
+}
+.import-status {
+    font-size: 12px;
+    opacity: .68;
+    line-height: 1.45;
+    padding: 2px 0;
+}
+.import-status.success { opacity: .82; }
+#generate-btn {
+    min-height: 50px;
+    font-size: 17px;
+    font-weight: 650;
+    border-radius: 10px;
+}
+#result-files { gap: 10px !important; }
+#package-note { margin: -2px 2px 2px; font-size: 12px; opacity: .66; }
+#package-note p { margin: 0 !important; }
+#result-panel .file-preview { min-height: 68px !important; }
+#status-output { margin-top: 2px; }
+.status-card {
+    border-radius: 10px;
+    border: 1px solid rgba(0,0,0,.08);
+    background: rgba(0,0,0,.018);
+    padding: 12px 14px;
+}
+.status-title { font-size: 14px; margin-bottom: 9px; }
+.metric-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 7px;
+}
+.metric-grid > div {
+    display: flex;
+    flex-direction: column;
+    padding: 8px 9px;
+    border-radius: 8px;
+    background: white;
+    border: 1px solid rgba(0,0,0,.06);
+}
+.metric-grid b { font-size: 12px; opacity: .64; font-weight: 500; }
+.metric-grid span { font-size: 16px; font-weight: 650; margin-top: 2px; }
+.status-meta { margin-top: 8px; font-size: 12px; opacity: .68; }
+.footer-note { opacity: .7; font-size: 12px; padding: 0 3px; }
+@media (max-width: 1050px) {
+    #app-shell { width: min(920px, calc(100vw - 24px)) !important; }
+    #main-row { flex-direction: column !important; }
+    #control-panel, #result-panel { width: 100% !important; }
+    #text-input textarea { min-height: 230px !important; }
+}
+@media (max-width: 650px) {
+    .gradio-container { padding: 10px 8px 18px !important; }
+    #app-shell { width: calc(100vw - 16px) !important; }
+    #control-panel, #result-panel { padding: 11px !important; border-radius: 10px; }
+    .metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 """
 
-with gr.Blocks(title=APP_NAME, css=CSS) as demo:
-    gr.Markdown(
-        """
-# 🎙️ Light TTS Studio
-**输入文本 → 在线试听 → 下载 MP3 / 中文字幕 / English SRT / 完整 ZIP**
 
-CPU 主机即可部署。TTS 使用 Edge 在线语音服务，本机无需 GPU、无需下载大型语音模型。
-"""
-    )
+with gr.Blocks(
+    title=APP_NAME,
+    fill_width=True,
+    delete_cache=(3600, max(3600, RETENTION_HOURS * 3600)),
+) as demo:
+    with gr.Column(elem_id="app-shell"):
+        gr.Markdown(
+            f"""
+# 🎙️ Light TTS Studio <small>v{APP_VERSION}</small>
+**手动输入 / TXT / Markdown → MP3 + 双语字幕完整包**  ·  CPU 即可部署 · 中文多音字发音增强 · 无需 TTS API Key
+""",
+            elem_id="app-header",
+        )
 
-    with gr.Row():
-        with gr.Column(scale=3):
-            text_input = gr.Textbox(
-                label="朗读文本",
-                placeholder="输入中文或英文文本……",
-                lines=14,
-                max_lines=30,
-                value="人工智能正在快速改变我们的工作方式。欢迎使用轻量文字转语音工具。",
-            )
-
-            with gr.Row():
-                voice = gr.Dropdown(
-                    choices=VOICE_CHOICES,
-                    value="zh-CN-XiaoxiaoNeural",
-                    label="音色",
-                )
-                style = gr.Dropdown(
-                    choices=list(STYLE_PRESETS.keys()),
-                    value="标准",
-                    label="朗读风格",
+        with gr.Row(elem_id="main-row", equal_height=True):
+            with gr.Column(scale=11, min_width=520, elem_id="control-panel"):
+                text_input = gr.Textbox(
+                    label="朗读文本",
+                    placeholder="输入中文或英文文本，或点击下方按钮导入 TXT / Markdown……",
+                    lines=10,
+                    max_lines=24,
+                    value="人工智能正在快速改变我们的工作方式。欢迎使用轻量文字转语音工具。",
+                    elem_id="text-input",
                 )
 
-            with gr.Row():
-                source_language = gr.Radio(
-                    choices=["自动判断", "中文", "英文"],
-                    value="自动判断",
-                    label="原文语言",
+                with gr.Row(elem_id="import-row"):
+                    import_file_btn = gr.UploadButton(
+                        "📄 导入 TXT / MD",
+                        file_types=[".txt", ".text", ".md", ".markdown", ".log"],
+                        file_count="single",
+                        type="filepath",
+                        variant="secondary",
+                        size="sm",
+                        min_width=170,
+                        elem_id="import-file-btn",
+                    )
+                    import_status = gr.HTML(
+                        '<div class="import-status">支持 TXT / Markdown；导入后会填入上方文本框，可继续手动编辑。</div>',
+                        elem_id="import-status",
+                    )
+
+                with gr.Row():
+                    voice = gr.Dropdown(
+                        choices=VOICE_CHOICES,
+                        value="zh-CN-XiaoxiaoNeural",
+                        label="音色",
+                        scale=1,
+                    )
+                    style = gr.Dropdown(
+                        choices=list(STYLE_PRESETS.keys()),
+                        value="标准",
+                        label="朗读风格",
+                        scale=1,
+                    )
+
+                with gr.Row():
+                    source_language = gr.Radio(
+                        choices=["自动判断", "中文", "英文"],
+                        value="自动判断",
+                        label="原文语言",
+                        scale=1,
+                    )
+                    make_translation = gr.Checkbox(
+                        value=True,
+                        label="完整 ZIP 中生成中英双语字幕",
+                        scale=1,
+                    )
+
+                with gr.Accordion("高级设置", open=False):
+                    pronunciation_mode = gr.Dropdown(
+                        choices=PRONUNCIATION_MODE_CHOICES,
+                        value="auto",
+                        label="中文发音纠正",
+                        info="自动模式先做上下文读音判断，仅当语境要求“非默认读音”时才使用通用同音锚点，避免过度替换；g2pW 模式可选本地上下文模型。字幕始终保持原文。",
+                    )
+                    pronunciation_custom = gr.Textbox(
+                        label="自定义发音替换（可选）",
+                        placeholder="仅在自动纠音仍不理想时填写：原词=朗读替代词\n例如：特殊人名=同音替代",
+                        lines=3,
+                        max_lines=8,
+                        info="这是兜底能力，不再要求提前维护大词典；自定义规则优先于自动纠音。",
+                    )
+                    translate_backend = gr.Dropdown(
+                        choices=TRANSLATE_BACKEND_CHOICES,
+                        value=TRANSLATE_BACKEND,
+                        label="字幕翻译引擎",
+                        info="自动模式优先使用已安装的 Argos 本地模型，否则使用免 Key 在线翻译。",
+                    )
+                    with gr.Row():
+                        rate = gr.Slider(-30, 50, value=0, step=1, label="额外语速 %")
+                        pitch = gr.Slider(-30, 30, value=0, step=1, label="额外音调 Hz")
+                        volume = gr.Slider(-30, 30, value=0, step=1, label="额外音量 %")
+
+                generate_btn = gr.Button(
+                    "🚀 生成语音与完整包",
+                    variant="primary",
+                    elem_id="generate-btn",
                 )
-                make_translation = gr.Checkbox(
-                    value=True,
-                    label="自动生成中英双语字幕",
+
+            with gr.Column(scale=9, min_width=440, elem_id="result-panel"):
+                audio_output = gr.Audio(
+                    label="语音预览",
+                    type="filepath",
                 )
 
-            with gr.Accordion("高级设置", open=False):
-                rate = gr.Slider(-30, 50, value=0, step=1, label="额外语速 (%)")
-                pitch = gr.Slider(-30, 30, value=0, step=1, label="额外音调 (Hz)")
-                volume = gr.Slider(-30, 30, value=0, step=1, label="额外音量 (%)")
+                with gr.Row(elem_id="result-files"):
+                    mp3_file = gr.File(label="🎵 下载 MP3", scale=1)
+                    zip_file = gr.File(label="📦 下载完整包 ZIP", scale=1)
 
-            generate_btn = gr.Button("🚀 生成语音与字幕", variant="primary", elem_id="generate-btn")
+                gr.Markdown(
+                    "完整 ZIP 内含 `speech.mp3`、中文字幕、English SRT、原文 SRT 与生成信息。",
+                    elem_id="package-note",
+                )
 
-        with gr.Column(scale=2):
-            audio_output = gr.Audio(label="语音预览", type="filepath")
-            mp3_file = gr.File(label="下载 MP3")
-            zip_file = gr.File(label="📦 一键下载完整 ZIP")
-            with gr.Accordion("单独下载字幕", open=True):
-                zh_srt = gr.File(label="中文字幕 SRT")
-                en_srt = gr.File(label="English SRT")
-                original_srt = gr.File(label="原文 SRT")
-            status = gr.Markdown("等待生成……")
+                status = gr.HTML(
+                    '<div class="status-card">等待生成……</div>',
+                    elem_id="status-output",
+                )
 
-    gr.Markdown(
-        """
+        gr.HTML(
+            """
 <div class="footer-note">
-提示：这里的“温柔 / 活力 / 新闻播报”等是由语速、音调和音量组合出的轻量预设，不等同于情感 TTS 模型的真实情绪控制。翻译依赖网络服务；翻译失败不会影响 MP3 和原文 SRT。
+说明：v1.5 优先返回 MP3，再完成 ZIP；相同文本/音色/参数会命中本地音频缓存。中文自动纠音使用上下文拼音判断；只对非默认读音做同音锚点纠正，减少语义/韵律干扰；字幕始终保持原文。
 </div>
 """
+        )
+
+    import_file_btn.upload(
+        fn=import_text_file,
+        inputs=[import_file_btn],
+        outputs=[text_input, import_status],
+        api_name="import_text_file",
     )
 
     generate_btn.click(
         fn=synthesize,
-        inputs=[text_input, voice, style, rate, pitch, volume, source_language, make_translation],
-        outputs=[audio_output, mp3_file, zh_srt, en_srt, original_srt, zip_file, status],
+        inputs=[
+            text_input,
+            voice,
+            style,
+            rate,
+            pitch,
+            volume,
+            source_language,
+            make_translation,
+            pronunciation_mode,
+            pronunciation_custom,
+            translate_backend,
+        ],
+        outputs=[
+            audio_output,
+            mp3_file,
+            zip_file,
+            status,
+        ],
         api_name="generate_tts",
     )
 
 
 if __name__ == "__main__":
-    demo.queue(default_concurrency_limit=2).launch(
+    demo.queue(default_concurrency_limit=GRADIO_CONCURRENCY).launch(
         server_name=HOST,
         server_port=PORT,
         share=SHARE,
         show_error=True,
+        footer_links=[],
+        run_history=False,
+        css=CSS,
     )

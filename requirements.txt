@@ -1,3 +1,6 @@
 gradio==6.24.0
 edge-tts==7.2.8
-deep-translator==1.11.4
+requests>=2.31,<3
+beautifulsoup4>=4.12,<5
+pypinyin==0.55.0
+pypinyin-dict==0.9.0

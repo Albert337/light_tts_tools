@@ -1,40 +1,61 @@
-# Light TTS Studio
+# Light TTS Studio v1.5.0
 
-一个轻量的 Gradio 在线文字转语音工具：输入中文或英文文本，一键生成 MP3、中文字幕 SRT、英文字幕 SRT、原文 SRT，并打包为 ZIP。
+轻量文字转语音 Web 工具：**手动输入 / TXT / Markdown → MP3 + 中文字幕 / English SRT + ZIP**。
 
-## 特性
+v1.5.0 重点解决两个问题：
 
-- CPU 即可运行，不需要 GPU
-- Edge TTS 直接输出 MP3
-- SentenceBoundary 生成同步 SRT 时间轴
-- 中文 / 英文常用男女音色
-- 标准、温柔、活力、沉稳、新闻播报、故事讲述、快速解说等轻量预设
-- 自定义语速、音调、音量
-- 自动判断中英文原文
-- 可选中英字幕互译
-- 一键下载完整 ZIP
-- 自动清理历史输出（默认保留 24 小时）
-- Windows / macOS / Linux / Docker 可运行
+1. **生成速度**：MP3 与字幕翻译解耦，先返回音频；翻译改成批量请求并设置极短等待窗口；重复内容使用本地音频缓存。
+2. **中文多音字**：不再依赖 v1.4 的手写短语纠音表。默认使用 `pypinyin + CC-CEDICT` 做上下文拼音判断，仅当语境选择“非默认读音”时，才把该多音字映射成“同音、单音字锚点”，只修改送给 TTS 的内部文本，字幕始终保留原文。可选 `g2pW` 上下文模型进一步提高多音字判别能力。
 
-> 注意：Edge TTS 与默认翻译方案均需要网络。服务器计算本身只需 CPU。
+> Edge-TTS 仍是默认 TTS 后端：音色多、部署轻、无需 API Key，但它是在线服务。v1.5 的“智能纠音”属于 TTS 前处理，不改变 Edge-TTS 本身的服务限制。
 
-## 1. 本地运行
+## 1. 功能
 
-推荐 Python 3.10 / 3.11 / 3.12。
+- Gradio 双栏居中 UI
+- 中文 / 英文文本手动输入
+- `.txt / .md / .markdown / .log` 文件导入
+- Markdown 常见标记自动清理
+- Edge-TTS MP3 生成与在线试听
+- 多音色、预设风格、语速 / 音调 / 音量
+- 中文 / English / 原文 SRT
+- 一键 ZIP：MP3 + 3 份 SRT + metadata.json
+- 字幕翻译：Argos 本地优先 / 免 Key 在线兜底 / 可关闭
+- **两阶段输出：MP3 先就绪，ZIP 后补齐**
+- **批量字幕翻译：避免一句一个 HTTP 请求**
+- **音频磁盘缓存：相同文本 + 音色 + 参数可快速复用**
+- **中文多音字自动上下文纠音，不依赖手工短语库**
+- 可选 `g2pW` 模型级多音字消歧
+- 自定义发音替换仅作为最后兜底
+
+## 2. 快速运行
+
+推荐 Python 3.10 / 3.11。
+
+### Windows
+
+解压后双击：
+
+```text
+start.bat
+```
 
 ### macOS / Linux
 
 ```bash
-cd light_tts_tool
 bash start.sh
 ```
 
-或者手动：
+### 手动运行
 
 ```bash
-python3 -m venv .venv
+python -m venv .venv
+
+# macOS / Linux
 source .venv/bin/activate
-python -m pip install --upgrade pip
+
+# Windows PowerShell
+# .venv\Scripts\Activate.ps1
+
 pip install -r requirements.txt
 python app.py
 ```
@@ -45,25 +66,194 @@ python app.py
 http://127.0.0.1:7860
 ```
 
-局域网访问：
+## 3. v1.5 为什么更快
+
+v1.4 的用户等待路径容易变成：
 
 ```text
-http://你的电脑IP:7860
+发音预处理 → Edge-TTS → 等字幕翻译 → 生成 SRT → ZIP → 页面返回
 ```
 
-### Windows
+v1.5 改成：
 
-双击 `start.bat`，或者：
+```text
+发音预处理
+    ↓
+Edge-TTS 首包优先
+    ├─────────────→ MP3 完成 → 第一时间回到页面，可试听/下载
+    │
+    └─ 首个音频包到达后才启动字幕翻译
+                       ↓
+                 批量翻译 / 极短等待
+                       ↓
+                     ZIP
+```
 
-```bat
-py -m venv .venv
-.venv\Scripts\activate
-python -m pip install --upgrade pip
-pip install -r requirements.txt
+关键优化：
+
+- 翻译不再阻塞 MP3 的第一结果。
+- Edge-TTS 建连时不同时抢占翻译网络请求；收到第一段音频后才启动翻译。
+- 多个字幕句子合并成批次翻译，减少网络往返。
+- 默认翻译总超时 3 秒，MP3 完成后只再等待 0.9 秒。
+- Argos 模型对象缓存，并序列化 CPU 推理，避免多个 Worker 同时抢 CPU。
+- ZIP 使用 `ZIP_STORED`：MP3 本身已经压缩，不再浪费 CPU 做二次压缩。
+- 相同 TTS 输入、音色、rate/pitch/volume 使用磁盘缓存。
+
+### 速度相关环境变量
+
+```bash
+ENABLE_AUDIO_CACHE=true
+AUDIO_CACHE_MAX_FILES=256
+TRANSLATE_CONNECT_TIMEOUT=1.0
+TRANSLATE_READ_TIMEOUT=2.5
+TRANSLATE_TOTAL_TIMEOUT=3.0
+TRANSLATE_GRACE_AFTER_TTS=0.9
+TRANSLATE_BATCH_MAX_CHARS=3200
+TRANSLATE_WORKERS=2
+GRADIO_CONCURRENCY=4
+```
+
+如果你**只要最快 MP3**，页面取消勾选“完整 ZIP 中生成中英双语字幕”，翻译链路完全不执行。
+
+## 4. v1.5 多音字方案
+
+### 4.1 为什么不再维护大词典
+
+v1.4 类似：
+
+```text
+银行行长=银行航长
+六安=陆安
+长安=常安
+```
+
+这种做法可控，但覆盖面取决于你提前写了多少规则。
+
+v1.5 默认改成：
+
+```text
+原始中文
+   ↓
+pypinyin + 扩展短语数据判断上下文拼音
+   ↓
+只关注“本身存在多个读音”的汉字
+   ↓
+按当前语境确定目标拼音，例如 行 → hang2
+   ↓
+若目标读音就是默认读音：保留原字
+若目标是非默认读音：自动从完整汉字拼音库寻找同音且单音的汉字锚点
+   ↓
+只改 TTS 内部文本
+```
+
+例如原文：
+
+```text
+银行行长今天出行。
+```
+
+如果上下文 G2P 判定“银行”的“行”为非默认读音 `hang2`，程序才用单音同音字锚点强制该读音；像“行走”这种已经是默认读音的场景保持原字，让 Edge-TTS 获得更自然的词义与韵律上下文。用户字幕仍然是原始句子。
+
+这意味着不需要提前准备“银行行长”“出行”等大量业务短语。
+
+### 4.2 三种模式
+
+高级设置 → 中文发音纠正：
+
+- `自动纠音 · 轻量上下文（推荐）`：pypinyin + CC-CEDICT，速度快，CPU 开销小。
+- `智能 G2P · g2pW（可选模型）`：BERT/ONNX 上下文多音字模型，准确性潜力更高，但首次加载与 CPU 占用更大。
+- `仅自定义替换`：只用你自己定义的少量专名规则。
+- `关闭发音纠正`：完全交给 Edge-TTS 原生判断，速度路径最短。
+
+### 4.3 自定义规则仍然保留
+
+只建议用于：特殊人名、企业名、内部产品名等模型无法知道的专名。
+
+```text
+原词=朗读替代词
+```
+
+它不再是主纠音机制。
+
+## 5. 可选：启用 g2pW 智能上下文消歧
+
+默认安装不带模型，避免把轻量工具膨胀成几百 MB / GB。
+
+先安装可选依赖：
+
+```bash
+pip install -r requirements-smart-pronunciation.txt
+```
+
+准备：
+
+- `G2PWModel-v2-onnx`
+- `bert-base-chinese`
+
+然后配置绝对路径：
+
+```bash
+export G2PW_MODEL_DIR=/absolute/path/to/G2PWModel-v2-onnx
+export G2PW_BERT_DIR=/absolute/path/to/bert-base-chinese
 python app.py
 ```
 
-## 2. Docker 运行
+Windows PowerShell：
+
+```powershell
+$env:G2PW_MODEL_DIR="D:\models\G2PWModel-v2-onnx"
+$env:G2PW_BERT_DIR="D:\models\bert-base-chinese"
+python app.py
+```
+
+页面选择：
+
+```text
+智能 G2P · g2pW（可选模型）
+```
+
+未安装/未配置时会自动回退到轻量 pypinyin 模式，不影响主功能。
+
+## 6. 字幕翻译
+
+高级设置提供：
+
+- 自动：Argos 本地模型优先，否则免 Key 在线翻译
+- 免 Key 在线
+- Argos 离线
+
+如果需要稳定、完全离线的字幕翻译：
+
+```bash
+pip install -r requirements-offline-translate.txt
+python setup_offline_translation.py
+```
+
+注意：Argos 本地翻译和 g2pW 智能纠音都是 CPU 模型。低核 CPU 上不要盲目增加并发，否则会互相抢占 CPU。
+
+## 7. 输出结构
+
+一次任务目录：
+
+```text
+outputs/20260818_xxxxxx_xxxxxx/
+├── speech.mp3
+├── subtitle_original.srt
+├── subtitle_zh.srt
+├── subtitle_en.srt
+├── metadata.json
+└── tts_package.zip
+```
+
+`metadata.json` 会记录：
+
+- TTS 音色与参数
+- 是否命中音频缓存
+- 发音纠正模式 / provider / 命中位置
+- 翻译 provider / 是否超时
+- TTS、翻译、打包耗时
+
+## 8. Docker
 
 ```bash
 docker compose up -d --build
@@ -75,78 +265,58 @@ docker compose up -d --build
 http://127.0.0.1:7860
 ```
 
-停止：
+默认 Docker 只包含轻量 pypinyin 纠音。g2pW 需要额外模型挂载；建议先在宿主机验证后再容器化。
 
-```bash
-docker compose down
-```
+## 9. 性能诊断
 
-## 3. 输出文件
-
-每次生成会创建：
+页面生成状态会直接显示：
 
 ```text
-outputs/20260818_095000_xxxxxx/
-├── speech.mp3
-├── subtitle_zh.srt
-├── subtitle_en.srt
-├── subtitle_original.srt
-├── metadata.json
-└── tts_package.zip
+音频就绪  2.80s
+翻译      0.72s
+打包      0.01s
 ```
 
-`tts_package.zip` 内含 MP3、三份字幕和生成参数 metadata。
+判断方法：
 
-## 4. 环境变量
+- `音频就绪` 很慢：主要是 Edge-TTS 网络/代理/服务链路，增加 Python 线程不会明显改善单条短文本。
+- `翻译` 很慢：关闭双语字幕、安装 Argos，或调整翻译网络。
+- 第二次完全相同输入明显更快：说明音频缓存生效。
+- g2pW 模式首次调用慢、之后变快：通常是模型初始化成本。
 
-可以在启动前设置：
+## 10. 仍然存在的边界
 
-| 变量 | 默认值 | 说明 |
-|---|---:|---|
-| `TTS_HOST` | `0.0.0.0` | Gradio 监听地址 |
-| `TTS_PORT` | `7860` | 服务端口 |
-| `TTS_SHARE` | `false` | 是否启用 Gradio share |
-| `OUTPUT_RETENTION_HOURS` | `24` | 输出保留小时数，<=0 表示不自动清理 |
-| `EDGE_TTS_PROXY` | 空 | Edge TTS HTTP/SOCKS 代理地址（如你的网络环境需要） |
+1. Edge-TTS 是在线服务，不是本地模型。
+2. Edge-TTS 不提供任意 phoneme/SSML 注入，因此当前“同音锚点”属于工程化兼容层，而不是原生 phoneme 控制。
+3. pypinyin 的轻量模式依然可能在罕见人名、地名、古文中判断错误；这类场景推荐 g2pW 或少量自定义专名规则。
+4. 如果后续要完全离线，可增加 MeloTTS 后端；其官方项目支持中文/中英混读，并说明 CPU 可实时推理。
 
-示例：
-
-```bash
-TTS_PORT=8080 OUTPUT_RETENTION_HOURS=12 python app.py
-```
-
-## 5. 字幕说明
-
-- TTS 使用 `SentenceBoundary` 元数据生成时间轴。
-- 中文原文：中文字幕使用原句，英文字幕使用翻译结果。
-- 英文原文：英文字幕使用原句，中文字幕使用翻译结果。
-- 若关闭“自动生成中英双语字幕”，两份字幕都会保留原文时间轴与文字。
-- 翻译服务不可用时，MP3 和原文字幕仍可正常导出。
-
-## 6. 风格说明
-
-“温柔 / 活力 / 沉稳 / 新闻播报”等预设是 `rate + pitch + volume` 的组合，不是真正的情感控制模型。若后续需要声音克隆、真实情绪、角色声音，可把 TTS 后端升级为 CosyVoice / Qwen-TTS 一类模型。
-
-## 7. 测试
-
-无需安装项目依赖即可运行纯工具函数测试：
-
-```bash
-python -m unittest discover -s tests -v
-```
-
-也可以检查语法：
+## 11. 测试
 
 ```bash
 python -m py_compile app.py
+python -m unittest discover -s tests -v
 ```
 
-## 8. 生产部署建议
+当前包内包含 13 个基础单元测试，覆盖文本解析、Markdown、字幕分句、批量翻译 marker、自定义纠音、异步生成器结构等。
 
-如果直接暴露到公网，建议在 Gradio 前面放 Nginx / Caddy，并增加 HTTPS、访问认证和请求大小限制。多人同时使用时可根据 CPU / 网络情况调整：
+## 12. 项目文件
 
-```python
-demo.queue(default_concurrency_limit=2)
+```text
+light_tts_tool_v1.5.0/
+├── app.py
+├── requirements.txt
+├── requirements-smart-pronunciation.txt
+├── requirements-offline-translate.txt
+├── setup_offline_translation.py
+├── pronunciation_rules.example.txt
+├── README.md
+├── CHANGELOG.md
+├── Dockerfile
+├── docker-compose.yml
+├── start.sh
+├── start.bat
+├── .env.example
+├── tests/
+└── outputs/
 ```
-
-Edge TTS 的主要等待时间来自在线 TTS 服务，而不是本机 CPU 推理。

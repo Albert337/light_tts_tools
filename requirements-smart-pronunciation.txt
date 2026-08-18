@@ -1,0 +1,4 @@
+# Optional: model-based Mandarin polyphone disambiguation.
+# g2pW still needs local model files. Configure G2PW_MODEL_DIR and G2PW_BERT_DIR.
+g2pw
+# Install a PyTorch build suitable for your OS/CPU separately when required by g2pW.

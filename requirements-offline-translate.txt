@@ -1,0 +1,2 @@
+# Optional: install this only if you want fully local Chinese <-> English subtitle translation.
+argostranslate==1.11.0
